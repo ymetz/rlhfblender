@@ -68,13 +68,26 @@ async def startup():
     await db_handler.create_table_from_model(database, TrackingItem)
 
     # initialize logger
-    logger_type = os.environ.get("RLHFBLENDER_LOGGER_TYPE", "csv")
+    logger_type = os.environ.get("RLHFBLENDER_LOGGER_TYPE", "csv").strip().lower()
     if logger_type == "sql":
         app.state.logger = SQLLogger(None, None, os.path.join("logs"))
     elif logger_type == "json":
         app.state.logger = JSONLogger(None, None, os.path.join("logs"))
+    elif logger_type == "csv":
+        app.state.logger = CSVLogger(None, None, os.path.join("logs"))
+    elif logger_type in {"google", "google_sheets", "gsheets"}:
+        credentials_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "google-service-account.json")
+        if os.path.isfile(credentials_file):
+            print("Using Google Sheets logger.")
+            app.state.logger = GoogleSheetsLogger(None, None, os.path.join("logs"), credentials_file)
+        else:
+            print(
+                "[WARN] RLHFBLENDER_LOGGER_TYPE requests Google Sheets logger but credentials file "
+                f"'{credentials_file}' is missing. Falling back to CSV logger."
+            )
+            app.state.logger = CSVLogger(None, None, os.path.join("logs"))
     else:
-        # check if credentials file is provided, if so use Google Sheets logger
+        # Auto mode for backwards compatibility: prefer Google Sheets when credentials are present.
         credentials_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "google-service-account.json")
         if os.path.isfile(credentials_file):
             print("Using Google Sheets logger.")
@@ -100,6 +113,10 @@ async def startup():
 @app.on_event("shutdown")
 async def shutdown():
     await database.disconnect()
+    # Stop live-learning worker processes (rollouts / projections)
+    from rlhfblender.live_learning.pipeline import shutdown_executors
+
+    shutdown_executors()
 
 
 # Allow CORS
@@ -304,15 +321,16 @@ async def load_setup(req: LoadSetupRequest):
 
 @app.get("/retrieve_logs", tags=["LOGS"])
 async def retrieve_logs():
-    # Return list of CSV files from logs directory, zip them and proide download link
+    # Include both the feedback logs and dedicated nested survey JSON files.
     logs = []
     try:
-        for filename in os.listdir("logs"):
-            if filename.endswith(".csv"):
-                logs.append(filename)
+        for root, _, filenames in os.walk("logs"):
+            for filename in filenames:
+                if filename.endswith((".csv", ".json")):
+                    logs.append(os.path.join(root, filename))
         with zipfile.ZipFile("logs.zip", "w") as zip:
             for log in logs:
-                zip.write(os.path.join("logs", log))
+                zip.write(log, arcname=os.path.relpath(log, "logs"))
         return FileResponse("logs.zip", media_type="application/zip", filename="logs.zip")
     except FileNotFoundError:
         return {"message": "No logs found."}

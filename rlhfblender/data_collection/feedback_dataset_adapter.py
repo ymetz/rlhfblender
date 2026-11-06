@@ -155,8 +155,11 @@ class FeedbackDatasetAdapter:
                     and all(str(fb.targets[j].target_id) in segment_map for j in range(2))
                 ):
                     idx1, idx2 = segment_map[str(fb.targets[0].target_id)], segment_map[str(fb.targets[1].target_id)]
-                    pref = 1 if fb.content.preferences[0] > fb.content.preferences[1] else 0
-                    data["preferences"].append([idx1, idx2, pref])
+                    # Put the preferred segment first (preferred_index = 0) to match FeedbackDataset & nll_loss
+                    if fb.content.preferences[0] >= fb.content.preferences[1]:
+                        data["preferences"].append([idx1, idx2, 0])
+                    else:
+                        data["preferences"].append([idx2, idx1, 0])
 
             if data["segments"]:
                 feedback_by_type["comparative"] = data

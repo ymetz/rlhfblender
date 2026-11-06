@@ -227,16 +227,17 @@ class FeedbackDataset(Dataset):
 
                 self.targets.append((obs, actions, mask))
 
-            self.preds = feedback_data["ratings"]
+            self.preds = [np.float32(r) for r in feedback_data["ratings"]]
             # add noise to the ratings
             if noise_level > 0:
                 # apply noise, accounting for clipping at the borders [0,9]
-                self.preds = truncated_gaussian_vectorized(
+                noisy_preds = truncated_gaussian_vectorized(
                     mean=self.preds,
                     width=noise_level * 10 * np.ones_like(self.preds),
                     low=0,
                     upp=9,
                 )
+                self.preds = [np.float32(r) for r in np.atleast_1d(noisy_preds)]
             
             # Initialize empty ranks and partition_ids for non-comparative feedback
             self.ranks = [0.0] * len(self.targets)
@@ -318,10 +319,13 @@ class FeedbackDataset(Dataset):
                         flipped += 1
                     self.preds.append(0)
                 else:
-                    self.targets.append(((obs, actions, mask), (obs2, actions2, mask2)))
+                    if rew2 > rew1:
+                        self.targets.append(((obs2, actions2, mask2), (obs, actions, mask)))
+                    else:
+                        self.targets.append(((obs, actions, mask), (obs2, actions2, mask2)))
                     self.preds.append(0)
                 
-                self.ranks.append(synthetic_rank)
+                self.ranks.append(np.float32(synthetic_rank))
             
             # Compute stratification partitions if stratifier is provided
             if stratifier is not None and all_examples:
@@ -510,9 +514,9 @@ class FeedbackDataset(Dataset):
                         low=cluster_rew_min,
                         upp=cluster_rew_max,
                     )
-                    self.preds.append(rew.item())
+                    self.preds.append(np.float32(rew.item()))
                 else:
-                    self.preds.append(cluster_representative[2])
+                    self.preds.append(np.float32(cluster_representative[2]))
             
             # Initialize empty ranks and partition_ids for descriptive feedback
             self.ranks = [0.0] * len(self.targets)
@@ -575,6 +579,8 @@ class FeedbackDataset(Dataset):
         print("Dataset loaded")
         print(f"N TARGETS AVAILABLE: {len(self.targets)}, N_FEEDBACK: {n_feedback}")
 
+        self._use_rt_rank = stratifier is not None
+
         if n_feedback != -1 and n_feedback < len(self.targets):
             # is a bit inefficient as we first collected the entire dataset..but we just have to do it once
             rng = np.random.default_rng(seed)
@@ -589,12 +595,11 @@ class FeedbackDataset(Dataset):
 
     def __getitem__(self, index):
         """Return item with given index."""
-        if hasattr(self, 'ranks') and len(self.ranks) > 0:
+        if getattr(self, "_use_rt_rank", False) and hasattr(self, "ranks") and len(self.ranks) > 0:
             # Return additional data for RT-rank loss
-            return (self.targets[index], self.preds[index], 
-                   self.ranks[index], self.partition_ids[index])
-        else:
-            return self.targets[index], self.preds[index]
+            return (self.targets[index], self.preds[index],
+                    np.float32(self.ranks[index]), self.partition_ids[index])
+        return self.targets[index], self.preds[index]
 
 
 class LoadFeedbackDataset(FeedbackDataset):

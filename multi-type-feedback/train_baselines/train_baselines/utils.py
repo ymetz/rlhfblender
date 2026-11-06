@@ -6,6 +6,7 @@ from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 import gymnasium as gym
+import numpy as np
 import stable_baselines3 as sb3  # noqa: F401
 import torch as th  # noqa: F401
 import yaml
@@ -512,6 +513,143 @@ def get_model_path(
 
 
 # ======= Metaworld compabtability ========
+def _batched_subproc_worker(remote, parent_remote, env_fn_wrappers) -> None:
+    parent_remote.close()
+    envs = [fn.var() for fn in env_fn_wrappers]
+    n = len(envs)
+    obs_buf = np.zeros((n, *envs[0].observation_space.shape), dtype=envs[0].observation_space.dtype)
+    rew_buf = np.zeros(n, dtype=np.float32)
+    done_buf = np.zeros(n, dtype=bool)
+    try:
+        while True:
+            cmd, data = remote.recv()
+            if cmd == "step":
+                infos = []
+                for i, env in enumerate(envs):
+                    obs, rew, term, trunc, info = env.step(data[i])
+                    done = bool(term or trunc)
+                    if done:
+                        info["terminal_observation"] = obs
+                        obs, _ = env.reset()
+                    obs_buf[i] = obs
+                    rew_buf[i] = rew
+                    done_buf[i] = done
+                    infos.append(info if (done or "episode" in info) else {"success": info.get("success", 0.0)})
+                remote.send((obs_buf, rew_buf, done_buf, infos))
+            elif cmd == "reset":
+                for i, env in enumerate(envs):
+                    obs, _ = env.reset()
+                    obs_buf[i] = obs
+                remote.send(obs_buf)
+            elif cmd == "close":
+                for env in envs:
+                    env.close()
+                remote.close()
+                break
+            elif cmd == "get_attr":
+                remote.send([getattr(env, data) for env in envs])
+            elif cmd == "set_attr":
+                attr_name, value = data
+                for env in envs:
+                    setattr(env, attr_name, value)
+                remote.send(None)
+            elif cmd == "env_method":
+                method_name, method_args, method_kwargs = data
+                remote.send([getattr(env, method_name)(*method_args, **method_kwargs) for env in envs])
+            elif cmd == "env_is_wrapped":
+                from stable_baselines3.common.env_util import is_wrapped
+
+                remote.send([is_wrapped(env, data) for env in envs])
+    except EOFError:
+        pass
+
+
+class BatchedSubprocVecEnv(VecEnv):
+    """PufferLib-inspired VecEnv where K worker processes each step M environments sequentially,
+    reducing OS pipe IPC and context-switching overhead by a factor of M.
+    """
+
+    def __init__(self, env_fns: List[Callable[[], gym.Env]], n_workers: int = 8):
+        import multiprocessing as mp
+        from stable_baselines3.common.vec_env.base_vec_env import CloudpickleWrapper
+
+        n_envs = len(env_fns)
+        self.n_workers = max(1, min(n_workers, n_envs))
+        while n_envs % self.n_workers != 0 and self.n_workers > 1:
+            self.n_workers -= 1
+        self.envs_per_worker = n_envs // self.n_workers
+
+        dummy = env_fns[0]()
+        obs_space = dummy.observation_space
+        act_space = dummy.action_space
+        dummy.close()
+        super().__init__(n_envs, obs_space, act_space)
+
+        ctx = mp.get_context("spawn")
+        self.remotes, self.work_remotes = zip(*[ctx.Pipe() for _ in range(self.n_workers)])
+        self.processes = []
+        for w_idx, (work_remote, remote) in enumerate(zip(self.work_remotes, self.remotes)):
+            chunk = env_fns[w_idx * self.envs_per_worker : (w_idx + 1) * self.envs_per_worker]
+            args = (work_remote, remote, [CloudpickleWrapper(fn) for fn in chunk])
+            proc = ctx.Process(target=_batched_subproc_worker, args=args, daemon=True)
+            proc.start()
+            self.processes.append(proc)
+            work_remote.close()
+
+    def step_async(self, actions: np.ndarray) -> None:
+        chunks = np.asarray(actions).reshape(self.n_workers, self.envs_per_worker, *actions.shape[1:])
+        for remote, chunk in zip(self.remotes, chunks):
+            remote.send(("step", chunk))
+
+    def step_wait(self):
+        results = [remote.recv() for remote in self.remotes]
+        obs, rews, dones, infos_nested = zip(*results)
+        infos = [info for chunk in infos_nested for info in chunk]
+        return np.concatenate(obs, axis=0), np.concatenate(rews, axis=0), np.concatenate(dones, axis=0), infos
+
+    def reset(self):
+        for remote in self.remotes:
+            remote.send(("reset", None))
+        obs = [remote.recv() for remote in self.remotes]
+        return np.concatenate(obs, axis=0)
+
+    def close(self) -> None:
+        if getattr(self, "closed", False):
+            return
+        for remote in self.remotes:
+            try:
+                remote.send(("close", None))
+            except Exception:
+                pass
+        for proc in self.processes:
+            proc.join(timeout=5)
+        self.closed = True
+
+    def get_attr(self, attr_name: str, indices=None) -> List[Any]:
+        for remote in self.remotes:
+            remote.send(("get_attr", attr_name))
+        flat = [item for remote in self.remotes for item in remote.recv()]
+        return [flat[i] for i in self._get_indices(indices)]
+
+    def set_attr(self, attr_name: str, value: Any, indices=None) -> None:
+        for remote in self.remotes:
+            remote.send(("set_attr", (attr_name, value)))
+        for remote in self.remotes:
+            remote.recv()
+
+    def env_method(self, method_name: str, *method_args, indices=None, **method_kwargs) -> List[Any]:
+        for remote in self.remotes:
+            remote.send(("env_method", (method_name, method_args, method_kwargs)))
+        flat = [item for remote in self.remotes for item in remote.recv()]
+        return [flat[i] for i in self._get_indices(indices)]
+
+    def env_is_wrapped(self, wrapper_class: Type[gym.Wrapper], indices=None) -> List[bool]:
+        for remote in self.remotes:
+            remote.send(("env_is_wrapped", wrapper_class))
+        flat = [item for remote in self.remotes for item in remote.recv()]
+        return [flat[i] for i in self._get_indices(indices)]
+
+
 def make_vec_metaworld_env(
     env_id: str,
     n_envs: int = 1,
@@ -524,6 +662,7 @@ def make_vec_metaworld_env(
     vec_env_cls: Optional[Type[Union[DummyVecEnv, SubprocVecEnv]]] = None,
     vec_env_kwargs: Optional[Dict[str, Any]] = None,
     monitor_kwargs: Optional[Dict[str, Any]] = None,
+    fast_rlhf: bool = False,
 ) -> VecEnv:
     """
     Create a wrapped, monitored ``VecEnv``.
@@ -543,20 +682,36 @@ def make_vec_metaworld_env(
     :param vec_env_cls: A custom ``VecEnv`` class constructor. Default: None.
     :param vec_env_kwargs: Keyword arguments to pass to the ``VecEnv`` class constructor.
     :param monitor_kwargs: Keyword arguments to pass to the ``Monitor`` class constructor.
+    :param fast_rlhf: When True (RLHF training where a learned reward wrapper replaces the env
+        reward), skip MetaWorld's expensive ground-truth shaped reward calculation and compute
+        only ``info['success']``.
     :return: The wrapped environment
     """
     from train_baselines.wrappers import MetaWorldMonitor
 
-    env_kwargs = {} if env_kwargs is None else env_kwargs
+    env_kwargs = {"disable_env_checker": True, **(env_kwargs or {})}
     vec_env_kwargs = {} if vec_env_kwargs is None else vec_env_kwargs
     monitor_kwargs = {} if monitor_kwargs is None else monitor_kwargs
 
     def make_env(rank):
         def _init():
-            print("METAWORLD SEED:", seed, rank)
-            env = gym.make("Meta-World/MT1", env_name=env_id, seed=seed, **env_kwargs)
-            if seed is not None:
-                env.action_space.seed(seed + rank)
+            # Importing metaworld registers the "Meta-World/*" env ids. This is needed inside
+            # SubprocVecEnv workers, which do not inherit the registry of the parent process.
+            import metaworld  # noqa: F401
+
+            env_seed = (seed + rank) if seed is not None else None
+            print("METAWORLD SEED:", env_seed, rank)
+            env = gym.make("Meta-World/MT1", env_name=env_id, seed=env_seed, **env_kwargs)
+            if env_seed is not None:
+                env.action_space.seed(env_seed)
+            if fast_rlhf and hasattr(env.unwrapped, "_target_pos") and os.environ.get("RLHFBLENDER_FAST_MW_EVAL", "1") != "0":
+                unwrapped = env.unwrapped
+
+                def _fast_evaluate_state(obs, action, _u=unwrapped):
+                    target_to_obj = float(np.linalg.norm(obs[4:7] - _u._target_pos))
+                    return 0.0, {"success": float(target_to_obj <= 0.05)}
+
+                unwrapped.evaluate_state = _fast_evaluate_state
             # Wrap the env in a Monitor wrapper
             # to have additional training information
             monitor_path = os.path.join(monitor_dir, str(rank)) if monitor_dir is not None else None
@@ -578,4 +733,8 @@ def make_vec_metaworld_env(
         # Default: use a DummyVecEnv
         vec_env_cls = DummyVecEnv
 
-    return vec_env_cls([make_env(i + start_index) for i in range(n_envs)], **vec_env_kwargs)
+    env_fns = [make_env(i + start_index) for i in range(n_envs)]
+    n_workers = int(os.environ.get("RLHFBLENDER_VEC_WORKERS", "8"))
+    if vec_env_cls is SubprocVecEnv and n_workers > 0 and n_envs > n_workers:
+        return BatchedSubprocVecEnv(env_fns, n_workers=n_workers)
+    return vec_env_cls(env_fns, **vec_env_kwargs)

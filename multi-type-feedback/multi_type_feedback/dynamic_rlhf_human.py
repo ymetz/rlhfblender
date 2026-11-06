@@ -724,6 +724,8 @@ class DynamicRLHF:
                     train_dataloaders=train_loader,
                     val_dataloaders=val_loader,
                 )
+                self.reward_models[feedback_type].to(self.device)
+                self.reward_models[feedback_type].eval()
 
                 # Extract final metrics
                 final_metrics = trainer.callback_metrics
@@ -811,6 +813,8 @@ class DynamicRLHF:
                     train_dataloaders=train_loader,
                     val_dataloaders=val_loader,
                 )
+                model.to(self.device)
+                model.eval()
 
                 # Extract final metrics
                 final_metrics = trainer.callback_metrics
@@ -884,6 +888,8 @@ class DynamicRLHF:
                 train_dataloaders=train_dataloader,
                 val_dataloaders=val_dataloader,
             )
+            model.to(self.device)
+            model.eval()
 
             # Extract final metrics for each feedback type
             final_metrics = trainer.callback_metrics
@@ -1035,6 +1041,65 @@ class DynamicRLHF:
         # Return average uncertainty across all trained models
         return np.mean(uncertainties) if uncertainties else 1.0
 
+    def compute_step_uncertainties_batched(
+        self, states: np.ndarray, actions: np.ndarray, chunk_size: int = 4096
+    ) -> np.ndarray:
+        """
+        Vectorised equivalent of calling ``_compute_step_uncertainty`` for every step.
+
+        Computes the per-step ensemble standard deviation for every feedback type that has
+        feedback and averages over the feedback types, using a few large forward passes
+        instead of one forward pass per environment step.
+
+        Args:
+            states: Array of shape [T, *obs_shape]
+            actions: Array of shape [T, action_dim] (already one-hot encoded for discrete spaces)
+            chunk_size: Max number of steps per forward pass
+
+        Returns:
+            Array of shape [T] with per-step uncertainties (1.0 if no model has been trained yet)
+        """
+        n_steps = int(states.shape[0]) if states is not None else 0
+        if n_steps == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        trained_types = [fb_type for fb_type in self.feedback_types if len(self.feedback_buffers[fb_type]) > 0]
+        if not trained_types:
+            return np.ones(n_steps, dtype=np.float32)
+
+        actions = np.asarray(actions)
+        if actions.ndim == 1:
+            actions = actions.reshape(n_steps, -1)
+
+        def _ensemble_std(model, st: torch.Tensor, act: torch.Tensor, feedback_type: str | None) -> torch.Tensor:
+            ensemble_count = getattr(model, "ensemble_count", 1)
+            if ensemble_count <= 1:
+                return torch.zeros(st.shape[0], device=st.device)
+            st_e = st.unsqueeze(0).expand(ensemble_count, *st.shape)
+            act_e = act.unsqueeze(0).expand(ensemble_count, *act.shape)
+            preds = model(st_e, act_e) if feedback_type is None else model(st_e, act_e, feedback_type)
+            if preds.dim() == 3 and preds.shape[-1] == 1:
+                preds = preds.squeeze(-1)
+            return preds.std(dim=0)
+
+        result = np.zeros(n_steps, dtype=np.float32)
+        with torch.no_grad():
+            for start in range(0, n_steps, chunk_size):
+                end = min(start + chunk_size, n_steps)
+                st = torch.as_tensor(states[start:end], dtype=torch.float32, device=self.device)
+                act = torch.as_tensor(actions[start:end], dtype=torch.float32, device=self.device)
+                per_type = []
+                for feedback_type in trained_types:
+                    if self.reward_model_type == "separate":
+                        per_type.append(_ensemble_std(self.reward_models[feedback_type], st, act, None))
+                    elif self.reward_model_type in ("multi-head", "unified"):
+                        model = list(self.reward_models.values())[0]
+                        per_type.append(_ensemble_std(model, st, act, feedback_type))
+                    else:
+                        raise ValueError(f"Unknown reward_model_type: {self.reward_model_type}")
+                result[start:end] = torch.stack(per_type, dim=0).mean(dim=0).float().cpu().numpy()
+        return result
+
     def compute_trajectory_overall_uncertainty(
         self, trajectory: List[Tuple[np.ndarray, np.ndarray, float, bool]], strategy: str = "average"
     ) -> float:
@@ -1182,37 +1247,48 @@ class DynamicRLHF:
         Input should be a tensor of shape (batch_size, model_count).
         """
         model_count = rewards.shape[1]
+        batch_count = rewards.shape[0]
+        rewards = rewards.to(dtype=torch.float32)
 
-        if self.reward_mean is None:
-            self.reward_mean = torch.zeros(model_count).to(self.device)
+        def _ensure_size(stat: Optional[torch.Tensor]) -> torch.Tensor:
+            # The number of active reward models can grow when a new feedback type receives
+            # its first feedback; pad the running statistics instead of failing.
+            if stat is None:
+                return torch.zeros(model_count, device=rewards.device, dtype=torch.float32)
+            stat = stat.to(device=rewards.device, dtype=torch.float32)
+            if stat.shape[0] < model_count:
+                pad = torch.zeros(model_count - stat.shape[0], device=rewards.device, dtype=torch.float32)
+                stat = torch.cat([stat, pad])
+            return stat[:model_count]
 
-        if self.squared_distance_from_mean is None:
-            self.squared_distance_from_mean = torch.zeros(model_count).to(self.device)
+        self.reward_mean = _ensure_size(self.reward_mean)
+        self.squared_distance_from_mean = _ensure_size(self.squared_distance_from_mean)
+        self.reward_counters = _ensure_size(self.reward_counters)
 
-        if self.reward_counters is None:
-            self.reward_counters = torch.zeros(model_count).to(self.device)
+        if batch_count == 0:
+            return rewards
 
-        standard_deviation = torch.ones(model_count).to(self.device)
+        # Vectorised Welford/Chan update: merge the statistics of the whole batch at once
+        # instead of looping over every (batch, model) element in Python. This function is
+        # called on every vectorised env step during RL training, so the loop was a hotspot.
+        batch_mean = rewards.mean(dim=0)
+        batch_m2 = ((rewards - batch_mean) ** 2).sum(dim=0)
+        prev_count = self.reward_counters
+        new_count = prev_count + batch_count
+        delta = batch_mean - self.reward_mean
+        self.reward_mean = self.reward_mean + delta * (batch_count / new_count)
+        self.squared_distance_from_mean = (
+            self.squared_distance_from_mean + batch_m2 + delta**2 * prev_count * batch_count / new_count
+        )
+        self.reward_counters = new_count
 
-        for batch_idx in range(rewards.shape[0]):
-            for reward_index in range(model_count):
-                reward = rewards[batch_idx, reward_index]
+        standard_deviation = torch.where(
+            new_count > 1,
+            torch.sqrt(torch.clamp(self.squared_distance_from_mean / torch.clamp(new_count - 1, min=1.0), min=1e-12)),
+            torch.ones_like(new_count),
+        )
 
-                # Welford's algorithm for calculating running mean and variance
-                self.reward_counters[reward_index] += 1
-
-                difference = reward - self.reward_mean[reward_index]
-                self.reward_mean[reward_index] += difference / self.reward_counters[reward_index]
-                new_difference = reward - self.reward_mean[reward_index]
-                self.squared_distance_from_mean[reward_index] += difference * new_difference
-
-                if self.reward_counters[reward_index] > 1:
-                    variance = self.squared_distance_from_mean[reward_index] / (self.reward_counters[reward_index] - 1)
-                    standard_deviation[reward_index] = torch.sqrt(variance)
-
-                rewards[batch_idx, reward_index] = (reward - self.reward_mean[reward_index]) / standard_deviation[reward_index]
-
-        return rewards
+        return (rewards - self.reward_mean) / standard_deviation
 
     def compute_ensemble_reward(self, state: np.ndarray, action: np.ndarray) -> np.ndarray:
         """
@@ -1352,27 +1428,18 @@ class DynamicRLHF:
         standardized_rewards = self.standardize_rewards(rewards_for_standardization)
         stacked_rewards = standardized_rewards.transpose(0, 1)  # back to (#models, batch_size)
 
-        # Calculate final rewards => shape [batch_size,]
-        batch_size = state.shape[0]
-        final_rewards = torch.zeros(batch_size, device=device, dtype=torch.float32)
+        # Calculate final rewards => shape [batch_size,] (vectorised over the batch)
+        # If any model has a positive uncertainty for an env, weight models by 1 / uncertainty
+        # (models with zero uncertainty get weight 1); otherwise just average over the models.
+        positive = stacked_uncerts > 0
+        safe_uncerts = torch.where(positive, stacked_uncerts, torch.ones_like(stacked_uncerts))
+        weights = torch.where(positive, 1.0 / safe_uncerts, torch.ones_like(stacked_uncerts))
+        weights = weights / weights.sum(dim=0, keepdim=True)
+        weighted_rewards = (stacked_rewards * weights).sum(dim=0)
+        mean_rewards = stacked_rewards.mean(dim=0)
+        final_rewards = torch.where(positive.any(dim=0), weighted_rewards, mean_rewards)
 
-        # Loop over each environment in the batch
-        for i in range(batch_size):
-            # For the i-th environment, gather all model rewards/uncertainties
-            r_i = stacked_rewards[:, i]  # shape (#models,)
-            u_i = stacked_uncerts[:, i]  # shape (#models,)
-
-            if torch.any(u_i > 0):
-                # If any model has a positive uncertainty, weight by 1 / uncertainty
-                w_i = torch.where(u_i > 0, 1.0 / u_i, torch.ones_like(u_i))
-                # Normalize weights
-                w_i /= w_i.sum()
-                final_rewards[i] = (r_i * w_i).sum()
-            else:
-                # Otherwise, just average over the models
-                final_rewards[i] = r_i.mean()
-
-        return final_rewards.cpu().numpy()  # shape: [batch_size,]
+        return final_rewards.to(dtype=torch.float32).cpu().numpy()  # shape: [batch_size,]
 
     def save_reward_models_checkpoint(self, checkpoint_step: int, exp_id: str) -> dict[str, str]:
         """
@@ -1544,7 +1611,11 @@ class DynamicRLHF:
         load_path = Path(load_path)
 
         # Load training state and configuration
+        # save() writes "<save_path>_state.pkl" next to the directory; older versions wrote
+        # "<save_path>/state.pkl". Support both.
         state_path = load_path / "state.pkl"
+        if not state_path.exists():
+            state_path = Path(str(load_path) + "_state.pkl")
         with open(state_path, "rb") as f:
             state_data = pickle.load(f)
 
@@ -1579,10 +1650,13 @@ class DynamicRLHF:
             agent_path = str(Path(load_path) / "rl_agent.zip")
             print(f"Loading RL agent from local path: {agent_path}")
 
-        if drlhf.algorithm == "ppo":
-            drlhf.rl_agent = PPO.load(agent_path)
+        # Re-use the (reward-wrapped) training env created during __init__ so the loaded agent
+        # can continue training.
+        training_env = drlhf.rl_agent.get_env() if drlhf.rl_agent is not None else None
+        if drlhf.algorithm.lower() == "ppo":
+            drlhf.rl_agent = PPO.load(agent_path, env=training_env, device=drlhf.device)
         else:
-            drlhf.rl_agent = SAC.load(agent_path)
+            drlhf.rl_agent = SAC.load(agent_path, env=training_env, device=drlhf.device)
 
         # Load reward models - check if using projection-compatible paths
         if "saved_model_paths" in state_data:
@@ -1595,12 +1669,23 @@ class DynamicRLHF:
                     model_path = saved_model_paths[feedback_type]
                     print(f"Loading {feedback_type} model from: {model_path}")
                     if Path(model_path).exists():
-                        # Use PyTorch Lightning's load_from_checkpoint for proper loading
+                        # Load checkpoint with weights_only=False (hyper_parameters contains gym.spaces.Box)
                         model_class = type(model)
-                        loaded_model = model_class.load_from_checkpoint(model_path)
-                        drlhf.reward_models[feedback_type] = loaded_model
-                        loaded_model.to(drlhf.device)
-                        loaded_model.eval()
+                        try:
+                            loaded_model = model_class.load_from_checkpoint(
+                                model_path,
+                                map_location=drlhf.device,
+                                weights_only=False,
+                            )
+                            drlhf.reward_models[feedback_type] = loaded_model
+                            loaded_model.to(drlhf.device)
+                            loaded_model.eval()
+                        except Exception:
+                            ckpt = torch.load(model_path, map_location=drlhf.device, weights_only=False)
+                            state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+                            model.load_state_dict(state_dict)
+                            model.to(drlhf.device)
+                            model.eval()
                     else:
                         print(f"Warning: Model file not found: {model_path}")
         else:
@@ -1609,8 +1694,9 @@ class DynamicRLHF:
             for feedback_type, model in drlhf.reward_models.items():
                 model_path = reward_models_path / f"{feedback_type}.ckpt"
                 if model_path.exists():
-                    model.load_state_dict(torch.load(model_path, map_location=drlhf.device))
+                    model.load_state_dict(torch.load(model_path, map_location=drlhf.device, weights_only=False))
                     model.to(drlhf.device)
+                    model.eval()
 
         # Restore training state
         drlhf.action_one_hot = state_data["action_one_hot"]

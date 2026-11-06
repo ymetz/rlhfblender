@@ -1,0 +1,386 @@
+"""
+Orchestration helpers for the live learning loop (sample -> feedback -> retrain -> sample).
+
+Speed-ups compared to the original sequential implementation:
+
+* Heavy work runs in worker threads/processes so the FastAPI event loop (status polling, other
+  participants) is never blocked.
+* Trajectories are collected in parallel by a persistent, pre-warmed process pool. Workers write
+  videos/thumbnails/episode files directly instead of dumping all renders into one consolidated
+  ``.npz`` that is re-read and split afterwards.
+* Reward-model uncertainties are computed for all collected steps in a few batched forward passes
+  (instead of one ensemble forward pass per environment step during collection).
+* The 2D projection + reward/uncertainty grid is only computed when the phase needs it (visual
+  interactive interface) and runs in a persistent warm process instead of two fresh interpreters.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import multiprocessing as mp
+import os
+import shutil
+import threading
+import time
+from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from rlhfblender.live_learning import projection_job, rollout_worker
+
+DATA_SUBDIRS = ("episodes", "rewards", "uncertainty", "env_states", "renders", "thumbnails")
+
+_executor_lock = threading.Lock()
+_rollout_executor: ProcessPoolExecutor | None = None
+_rollout_executor_workers = 0
+_projection_executor: ProcessPoolExecutor | None = None
+_rollout_warm_keys: set[tuple] = set()
+_projection_warm = False
+
+
+# --------------------------------------------------------------------------------------------
+# Executors
+# --------------------------------------------------------------------------------------------
+def _mp_context():
+    # "spawn" is the only start method that is safe with torch/MuJoCo/OpenGL on macOS and Linux.
+    return mp.get_context("spawn")
+
+
+def default_num_rollout_workers(n_trajectories: int) -> int:
+    env_value = os.environ.get("RLHFBLENDER_LIVE_WORKERS")
+    if env_value:
+        try:
+            return max(1, int(env_value))
+        except ValueError:
+            pass
+    cpu_count = os.cpu_count() or 2
+    # Leave some cores for RL training / the web server.
+    return max(1, min(n_trajectories, max(1, cpu_count - 2), 8))
+
+
+def get_rollout_executor(n_workers: int) -> ProcessPoolExecutor:
+    global _rollout_executor, _rollout_executor_workers
+    with _executor_lock:
+        if _rollout_executor is not None and _rollout_executor_workers >= n_workers:
+            return _rollout_executor
+        if _rollout_executor is not None:
+            _rollout_executor.shutdown(wait=False, cancel_futures=True)
+            _rollout_warm_keys.clear()
+        _rollout_executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=_mp_context())
+        _rollout_executor_workers = n_workers
+        return _rollout_executor
+
+
+def _reset_rollout_executor() -> None:
+    global _rollout_executor, _rollout_executor_workers
+    with _executor_lock:
+        if _rollout_executor is not None:
+            _rollout_executor.shutdown(wait=False, cancel_futures=True)
+        _rollout_executor = None
+        _rollout_executor_workers = 0
+        _rollout_warm_keys.clear()
+
+
+def get_projection_executor() -> ProcessPoolExecutor:
+    global _projection_executor
+    with _executor_lock:
+        if _projection_executor is None:
+            _projection_executor = ProcessPoolExecutor(max_workers=1, mp_context=_mp_context())
+        return _projection_executor
+
+
+def _reset_projection_executor() -> None:
+    global _projection_executor, _projection_warm
+    with _executor_lock:
+        if _projection_executor is not None:
+            _projection_executor.shutdown(wait=False, cancel_futures=True)
+        _projection_executor = None
+        _projection_warm = False
+
+
+def shutdown_executors() -> None:
+    """Shut down all worker pools (called on server shutdown)."""
+    _reset_rollout_executor()
+    _reset_projection_executor()
+
+
+def warmup_rollout_workers(env_name: str, env_kwargs: dict | None, env_seed: int | None, n_workers: int) -> list[Future]:
+    """Start the worker pool and build environments in the background (non-blocking)."""
+    key = (env_name, repr(sorted((env_kwargs or {}).items())), env_seed, n_workers)
+    if key in _rollout_warm_keys:
+        return []
+    try:
+        executor = get_rollout_executor(n_workers)
+        futures = [executor.submit(rollout_worker.warmup, env_name, env_kwargs, env_seed, True) for _ in range(n_workers)]
+        _rollout_warm_keys.add(key)
+        return futures
+    except Exception as exc:  # pragma: no cover - best effort
+        print(f"[live-learning] could not warm up rollout workers: {exc}")
+        return []
+
+
+def warmup_projection_worker() -> Future | None:
+    global _projection_warm
+    if _projection_warm:
+        return None
+    try:
+        future = get_projection_executor().submit(projection_job.warmup)
+        _projection_warm = True
+        return future
+    except Exception as exc:  # pragma: no cover - best effort
+        print(f"[live-learning] could not warm up projection worker: {exc}")
+        return None
+
+
+# --------------------------------------------------------------------------------------------
+# Paths / files
+# --------------------------------------------------------------------------------------------
+def process_env_name(env_name: str) -> str:
+    # Must match the naming used by the sampler / data routes for data directories.
+    from rlhfblender.utils import process_env_name as _process_env_name
+
+    return _process_env_name(env_name)
+
+
+def output_name_for(env_name: str, exp_id: int | str, checkpoint_step: int) -> str:
+    env_processed = process_env_name(env_name)
+    return os.path.join(env_processed, f"{env_processed}_{exp_id}_{checkpoint_step}")
+
+
+def clear_output_dirs(output_name: str, data_root: str = "data") -> None:
+    """Remove stale display data of a previous (e.g. failed) attempt for this checkpoint."""
+    for sub in DATA_SUBDIRS:
+        path = os.path.join(data_root, sub, output_name)
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def write_feedback_status(
+    session_id: str, phase: int, status: str, avg_reward: float, avg_uncertainty: float, num_trajectories: int
+) -> None:
+    """Keep writing ``sessions/<id>/feedback_status.json`` for tools that read it."""
+    try:
+        sessions_dir = Path(f"sessions/{session_id}")
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        with open(sessions_dir / "feedback_status.json", "w") as f:
+            json.dump(
+                {
+                    "status": status,
+                    "phase": phase,
+                    "avg_predicted_reward": float(avg_reward),
+                    "avg_uncertainty": float(avg_uncertainty),
+                    "num_trajectories": int(num_trajectories),
+                    "timestamp": time.time(),
+                },
+                f,
+                indent=2,
+            )
+    except Exception as exc:
+        print(f"[live-learning] error saving feedback status: {exc}")
+
+
+# --------------------------------------------------------------------------------------------
+# Training steps (run in worker threads)
+# --------------------------------------------------------------------------------------------
+def load_feedback_for_phase(drlhf, feedback_dir: str, phase: int) -> dict[str, Any]:
+    """
+    Load the feedback submitted for this phase into the DynamicRLHF buffers.
+
+    Consumed files are moved to ``<feedback_dir>/consumed/phase_<n>/`` so feedback is never loaded
+    twice (previously, a feedback type that received no new feedback in a later phase had its old
+    file re-loaded, duplicating it in the buffer).
+    """
+    if not os.path.isdir(feedback_dir):
+        print(f"[live-learning] no feedback directory {feedback_dir}")
+        return {"total_loaded": 0}
+    files = sorted(f for f in os.listdir(feedback_dir) if f.startswith("dynamic_rlhf_feedback_") and f.endswith(".pkl"))
+    if not files:
+        print(f"[live-learning] no new feedback files in {feedback_dir}")
+        return {"total_loaded": 0}
+
+    stats = drlhf.load_feedback_dataset(os.path.join(feedback_dir, "dynamic_rlhf_feedback_"))
+
+    consumed_dir = os.path.join(feedback_dir, "consumed", f"phase_{phase}")
+    os.makedirs(consumed_dir, exist_ok=True)
+    for name in files:
+        try:
+            shutil.move(os.path.join(feedback_dir, name), os.path.join(consumed_dir, name))
+        except OSError as exc:
+            print(f"[live-learning] could not move consumed feedback file {name}: {exc}")
+    return stats if isinstance(stats, dict) else {"total_loaded": 0}
+
+
+def has_feedback(drlhf) -> bool:
+    return any(len(drlhf.feedback_buffers[ft]) > 0 for ft in drlhf.feedback_types)
+
+
+class _ProgressCallback:
+    """Factory for an SB3 callback that reports RL training progress into a dict."""
+
+    @staticmethod
+    def create(progress: dict[str, Any], total_steps: int):
+        from stable_baselines3.common.callbacks import BaseCallback
+
+        class ProgressCallback(BaseCallback):
+            def _on_training_start(self) -> None:
+                self._start = self.model.num_timesteps
+
+            def _on_step(self) -> bool:
+                if total_steps > 0 and self.n_calls % 50 == 0:
+                    progress["rl_progress"] = min(1.0, (self.model.num_timesteps - self._start) / total_steps)
+                return True
+
+        return ProgressCallback()
+
+
+def train_rl_agent(drlhf, total_steps: int, progress: dict[str, Any] | None = None) -> None:
+    """
+    Train the RL agent for ``total_steps`` additional steps on the learned reward.
+
+    Previously ``ExperimentManager.learn`` was used, which trains for the *full* ``n_timesteps``
+    budget every phase and closes the training env afterwards.
+    """
+    if total_steps is None or total_steps <= 0:
+        return
+    # Small MLP policies train slightly faster with few intra-op threads (benchmark: 4 threads ~10-15%
+    # faster than all 10 cores), and it leaves cores for the env subprocesses.
+    try:
+        import torch
+
+        torch.set_num_threads(max(1, int(os.environ.get("RLHFBLENDER_LIVE_TORCH_THREADS", "4"))))
+        torch.distributions.Distribution.set_default_validate_args(False)
+    except (ValueError, ImportError):
+        pass
+    callback = _ProgressCallback.create(progress, total_steps) if progress is not None else None
+    drlhf.rl_agent.learn(total_timesteps=int(total_steps), reset_num_timesteps=False, callback=callback)
+    if progress is not None:
+        progress["rl_progress"] = 1.0
+
+
+def save_rollout_policy(drlhf, path: str) -> str:
+    """Save the current policy to a private path that only the rollout workers read."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    drlhf.rl_agent.save(path)
+    return path if path.endswith(".zip") else path + ".zip"
+
+
+def _obs_rms_for(drlhf) -> dict | None:
+    try:
+        vec_normalize = drlhf.rl_agent.get_vec_normalize_env()
+    except Exception:
+        vec_normalize = None
+    if vec_normalize is None or not getattr(vec_normalize, "norm_obs", False):
+        return None
+    rms = vec_normalize.obs_rms
+    if isinstance(rms, dict):  # dict observation spaces are not supported here
+        return None
+    return {
+        "mean": np.asarray(rms.mean),
+        "var": np.asarray(rms.var),
+        "epsilon": float(vec_normalize.epsilon),
+        "clip_obs": float(vec_normalize.clip_obs),
+    }
+
+
+def collect_live_episodes(
+    drlhf,
+    policy_path: str | None,
+    output_name: str,
+    n_trajectories: int,
+    segment_length: int,
+    reset_seed_base: int,
+    n_workers: int,
+    progress: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect ``n_trajectories`` episodes in parallel and write their display data."""
+    clear_output_dirs(output_name)
+
+    n_workers = max(1, min(n_workers, n_trajectories))
+    chunks = [list(range(i, n_trajectories, n_workers)) for i in range(n_workers)]
+    base_task = {
+        "env_name": drlhf.env_name,
+        "env_kwargs": dict(drlhf.env_kwargs or {}),
+        "env_seed": drlhf.seed,
+        "algorithm": str(drlhf.algorithm),
+        "policy_path": policy_path,
+        "segment_length": int(segment_length),
+        "output_name": output_name,
+        "obs_rms": _obs_rms_for(drlhf),
+        # Special case for the MetaWorld renderer, which produces upside-down frames.
+        "rotate_renders": "metaworld" in drlhf.env_name.lower(),
+        "render": True,
+    }
+    tasks = [
+        {**base_task, "episode_indices": chunk, "reset_seed": int(reset_seed_base) + worker_idx}
+        for worker_idx, chunk in enumerate(chunks)
+        if chunk
+    ]
+
+    results: list[dict[str, Any]] = []
+    try:
+        executor = get_rollout_executor(n_workers)
+        futures = [executor.submit(rollout_worker.collect_episodes, task) for task in tasks]
+        for done_count, future in enumerate(futures, start=1):
+            results.extend(future.result())
+            if progress is not None:
+                progress["collection_progress"] = done_count / len(futures)
+    except BrokenProcessPool as exc:
+        print(f"[live-learning] rollout worker pool broke ({exc}); falling back to in-process collection")
+        _reset_rollout_executor()
+        results = []
+        for task in tasks:
+            results.extend(rollout_worker.collect_episodes(task))
+
+    results.sort(key=lambda item: item["episode_idx"])
+    return results
+
+
+def write_uncertainties(drlhf, episodes: list[dict[str, Any]], output_name: str, data_root: str = "data") -> tuple[float, float]:
+    """
+    Compute reward-model uncertainty for every collected step in one batched pass and save it.
+
+    Returns ``(avg_episode_return, avg_episode_uncertainty)``.
+    """
+    if not episodes:
+        return 0.0, 0.0
+
+    lengths = [len(ep["obs"]) for ep in episodes]
+    all_obs = np.concatenate([ep["obs"] for ep in episodes], axis=0)
+    all_actions = np.concatenate([np.asarray(ep["actions"]).reshape(len(ep["actions"]), -1) for ep in episodes], axis=0)
+    uncertainties = drlhf.compute_step_uncertainties_batched(all_obs, all_actions)
+
+    out_dir = os.path.join(data_root, "uncertainty", output_name)
+    os.makedirs(out_dir, exist_ok=True)
+    episode_uncertainties = []
+    offset = 0
+    for ep, length in zip(episodes, lengths):
+        values = uncertainties[offset : offset + length]
+        offset += length
+        np.save(os.path.join(out_dir, f"uncertainty_{ep['episode_idx']}.npy"), values)
+        episode_uncertainties.append(float(np.mean(values)) if length else 0.0)
+
+    avg_return = float(np.mean([float(np.sum(ep["rewards"])) for ep in episodes]))
+    avg_uncertainty = float(np.mean(episode_uncertainties)) if episode_uncertainties else 0.0
+    return avg_return, avg_uncertainty
+
+
+# --------------------------------------------------------------------------------------------
+# Projections
+# --------------------------------------------------------------------------------------------
+async def run_projection_job_async(job: dict[str, Any], timeout: float = 600.0) -> dict[str, Any]:
+    """Run the projection + prediction job in the persistent projection process (non-blocking)."""
+    loop = asyncio.get_running_loop()
+    try:
+        future = loop.run_in_executor(get_projection_executor(), projection_job.run_projection_job, job)
+        return await asyncio.wait_for(future, timeout=timeout)
+    except BrokenProcessPool as exc:
+        _reset_projection_executor()
+        return {"error": f"projection worker crashed: {exc}"}
+    except asyncio.TimeoutError:
+        # The worker may be stuck; recycle it so the next phase starts with a clean process.
+        _reset_projection_executor()
+        return {"error": f"projection job timed out after {timeout}s"}

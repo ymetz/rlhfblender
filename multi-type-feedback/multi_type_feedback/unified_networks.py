@@ -176,6 +176,9 @@ class UnifiedNetwork(LightningModule):
             # [existing code without repetition]
             pass
 
+        if isinstance(data, (list, tuple)) and len(data) > 2:
+            data = (data[0], data[1])
+
         if feedback_type in [
             "comparative",
             "demonstrative",
@@ -200,10 +203,9 @@ class UnifiedNetwork(LightningModule):
                 obs2 = obs2.repeat(*obs_repeat)
                 actions2 = actions2.repeat(*act_repeat)
                 mask2 = mask2.repeat(*mask_repeat)
-                preferred_indices = preferred_indices.repeat(
-                    self.ensemble_count, 1
-                ).squeeze()
-                print("PREFERRED INDICES", obs1.shape, preferred_indices, preferred_indices.shape)
+                preferred_indices = preferred_indices.repeat(self.ensemble_count).long().reshape(-1)
+            else:
+                preferred_indices = preferred_indices.long().reshape(-1)
 
             # Compute network outputs for both trajectories
             outputs1 = self.forward(obs1, actions1, feedback_type)
@@ -225,7 +227,6 @@ class UnifiedNetwork(LightningModule):
             log_probs = F.log_softmax(rewards, dim=1)
 
             # Compute NLL loss
-            print("LOG PROBS AND PREF. INDICES", log_probs, preferred_indices)
             loss = F.nll_loss(log_probs, preferred_indices)
 
         elif feedback_type in ["evaluative", "descriptive", "supervised"]:
@@ -245,8 +246,9 @@ class UnifiedNetwork(LightningModule):
                 masks = masks.repeat(*mask_repeat)
 
                 # Convert targets to float and repeat
-                targets = targets.float().repeat(self.ensemble_count, 1).squeeze()
-                print("targets", observations, observations.shape, targets, targets.shape)
+                targets = targets.float().repeat(self.ensemble_count).reshape(-1)
+            else:
+                targets = targets.float().reshape(-1)
 
             # Network output: (batch_size, segment_length, output_dim)
             outputs = self.forward(observations, actions, feedback_type)
@@ -261,7 +263,6 @@ class UnifiedNetwork(LightningModule):
             normalized_rewards = total_rewards * scale + bias
 
             # Compute MSE loss
-            print("LOG PROBS AND PREF. INDICES", normalized_rewards, targets)
             loss = F.mse_loss(normalized_rewards, targets)
 
         else:
@@ -279,14 +280,14 @@ class UnifiedNetwork(LightningModule):
         if isinstance(feedback_type, torch.Tensor):
             feedback_type = feedback_type.item()
 
-        self.log(f"train_loss_{feedback_type}", loss, on_epoch=True)
-        self.log("train_loss", loss, on_epoch=True)
+        self.log(f"train_loss_{feedback_type}", loss, on_epoch=True, batch_size=1)
+        self.log("train_loss", loss, on_epoch=True, batch_size=1)
 
         # Also log the learned normalization parameters
         if feedback_type in self.feedback_type_map:
             idx = self.feedback_type_map[feedback_type]
-            self.log(f"norm_scale_{feedback_type}", self.loss_scale[idx], on_epoch=True)
-            self.log(f"norm_bias_{feedback_type}", self.loss_bias[idx], on_epoch=True)
+            self.log(f"norm_scale_{feedback_type}", self.loss_scale[idx], on_epoch=True, batch_size=1)
+            self.log(f"norm_bias_{feedback_type}", self.loss_bias[idx], on_epoch=True, batch_size=1)
 
         return loss
 
@@ -295,8 +296,13 @@ class UnifiedNetwork(LightningModule):
         loss = self.universal_loss(batch)
 
         feedback_type = batch[0]
-        self.log(f"val_loss_{feedback_type}", loss, on_epoch=True)
-        self.log("val_loss", loss, on_epoch=True)
+        if isinstance(feedback_type, (list, tuple, torch.Tensor)):
+            feedback_type = feedback_type[0]
+        if isinstance(feedback_type, torch.Tensor):
+            feedback_type = feedback_type.item()
+
+        self.log(f"val_loss_{feedback_type}", loss, on_epoch=True, batch_size=1)
+        self.log("val_loss", loss, on_epoch=True, batch_size=1)
 
         return loss
 

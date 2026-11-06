@@ -1,16 +1,13 @@
-import json
+import asyncio
 import os
-import pickle
 import random
-import subprocess
-import sys
+import re
 import time
+import traceback
 import uuid
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 from databases import Database
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import JSONResponse
@@ -20,200 +17,179 @@ from train_baselines.exp_manager import ExperimentManager
 
 from rlhfblender.data_handling import database_handler as db_handler
 from rlhfblender.data_models.global_models import Experiment
-from rlhfblender.utils import process_env_name
-from rlhfblender.utils.data_generation import _process_benchmark_data, register_experiment
+from rlhfblender.live_learning import pipeline
+from rlhfblender.live_learning.projection_job import resolve_joint_projection_path
+from rlhfblender.utils.data_generation import register_experiment
 
 database = Database(os.environ.get("RLHFBLENDER_DB_HOST", "sqlite:///rlhfblender.db"))
 
 router = APIRouter(prefix="/dynamic_rlhf")
 
 # Import shared store for active human-in-the-loop training sessions
-from rlhfblender.routes.data import active_rlhf_sessions
+from rlhfblender.routes.data import active_rlhf_sessions  # noqa: E402
 
 # Simulation store for web demo
 simulation_store = {}
 
+# Project that per-session live-learning experiments are attached to (keeps the main project clean)
+LIVE_PROJECT = os.environ.get("RLHFBLENDER_LIVE_PROJECT", "RLHF-Blender-Live")
 
-def save_trajectories_to_data_dir(
-    trajectories: list[list[tuple[np.ndarray, np.ndarray, float, bool, float]]],
-    initial_states: list[Any],
-    env_name: str,
-    exp_id: str,
-    checkpoint_step: int,
-) -> str:
+# Default RL training budget per live phase and vectorized env type for RL training.
+# Benchmark (MetaWorld, 10-core M-series): SubprocVecEnv is 1.3-2x faster than DummyVecEnv for
+# 16-64 envs incl. the learned-reward wrapper (env stepping ~10K vs ~4.5K steps/s).
+DEFAULT_RL_STEPS = 100_000
+DEFAULT_VEC_ENV_TYPE = "subproc"
+
+# Default PPO overrides for live training (merged below any per-setup ``rl_hyperparams``).
+# 32 subproc envs saturate env stepping on a 10-core machine; with batch 1024 / 10 epochs a 100K-step
+# phase takes ~14s (vs. ~80s with the offline config: 16 envs, batch 64, 20 epochs) at ~1K gradient
+# steps per 100K env steps, and achieves the best ground-truth reward & success gain per wall-clock
+# second (batch 512 is ~18s at ~2K grad steps; batch 256 is ~20s at ~4K grad steps).
+# Disable with RLHFBLENDER_LIVE_PPO_DEFAULTS=0.
+DEFAULT_LIVE_PPO_HYPERPARAMS = {"n_envs": 32, "n_steps": 256, "batch_size": 1024, "n_epochs": 10}
+
+
+def effective_rl_hyperparams(algorithm: str, overrides: dict[str, Any] | None) -> dict[str, Any] | None:
+    defaults: dict[str, Any] = {}
+    if str(algorithm).lower() == "ppo" and os.environ.get("RLHFBLENDER_LIVE_PPO_DEFAULTS", "1") != "0":
+        defaults = dict(DEFAULT_LIVE_PPO_HYPERPARAMS)
+    merged = {**defaults, **(overrides or {})}
+    return merged or None
+
+# Session states in which a training iteration is still running
+RUNNING_STATES = {
+    "initializing",
+    "starting",
+    "training",
+    "collecting_initial_data",
+    "loading_feedback",
+    "training_reward_models",
+    "training_rl_agent",
+    "saving_checkpoint",
+    "saving_models",
+    "collecting_trajectories",
+    "computing_uncertainty",
+    "processing_trajectories",
+    "generating_projections",
+}
+
+PROGRESS_MAPPING = {
+    "idle": 0.0,
+    "initializing": 0.02,
+    "starting": 0.05,
+    "training": 0.1,
+    "collecting_initial_data": 0.2,
+    "loading_feedback": 0.1,
+    "training_reward_models": 0.2,
+    "training_rl_agent": 0.3,
+    "saving_checkpoint": 0.66,
+    "saving_models": 0.66,
+    "collecting_trajectories": 0.67,
+    "computing_uncertainty": 0.9,
+    "processing_trajectories": 0.9,
+    "generating_projections": 0.93,
+    "completed": 1.0,
+    "error": 0.0,
+}
+
+STATUS_MESSAGES = {
+    "idle": "No training in progress",
+    "initializing": "Initializing the learning agent...",
+    "starting": "Initializing training iteration...",
+    "training": "Training in progress...",
+    "collecting_initial_data": "Collecting initial trajectories...",
+    "loading_feedback": "Loading and processing human feedback...",
+    "training_reward_models": "Training reward models with feedback...",
+    "training_rl_agent": "Training RL agent with updated reward models...",
+    "saving_checkpoint": "Saving training checkpoint...",
+    "saving_models": "Saving trained models...",
+    "collecting_trajectories": "Collecting new trajectories with the updated agent...",
+    "computing_uncertainty": "Computing reward model uncertainty...",
+    "processing_trajectories": "Processing trajectories for visualization...",
+    "generating_projections": "Generating projections and uncertainty maps...",
+    "completed": "Training iteration completed successfully",
+}
+
+
+def is_simulation_mode(mode: str | None = None) -> bool:
     """
-    Save trajectories to the data directory in the format compatible with rlhfblender.
-    Creates a consolidated file similar to episode_recorder.py for use with _process_benchmark_data.
+    Decide whether a training request is simulated (pre-recorded data) or live.
 
-    Args:
-        trajectories: List of trajectories, each containing (obs, action, reward, done, uncertainty) tuples
-        initial_states: List of initial states for each trajectory
-        env_name: Environment name
-        exp_id: Experiment ID
-        checkpoint_step: Current checkpoint step (0 for initial collection)
-
-    Returns:
-        Path where the consolidated trajectory file was saved
+    The client can request a mode per call (``mode=live`` / ``mode=simulated``), e.g. derived from the
+    study setup's backend config. Without an explicit mode, the ``SIMULATE_TRAINING`` env var decides
+    (default: simulated).
     """
-    # Create buffers similar to episode_recorder
-    buffers = {
-        "obs": [],
-        "actions": [],
-        "rewards": [],
-        "dones": [],
-        "infos": [],
-        "states": [],
-        "probs": [],
-        "renders": [],
-        "env_states": [],
-        "uncertainty": [],  # Add uncertainty buffer
-    }
-    episode_rewards = []
-    episode_lengths = []
-
-    # Process each trajectory
-    for episode_idx, (trajectory, initial_state) in enumerate(zip(trajectories, initial_states)):
-        if not trajectory:
-            continue
-
-        # Extract components from trajectory
-        for step_idx, step_data in enumerate(trajectory):
-            if len(step_data) == 7:
-                obs, action, reward, done, uncertainty, render, save_state = step_data
-            else:
-                # Fallback for trajectory without render data
-                obs, action, reward, done, uncertainty = step_data
-                render = np.zeros((128, 128, 3), dtype=np.uint8)
-            is_last_step = step_idx == len(trajectory) - 1
-            buffers["obs"].append(np.squeeze(obs))
-            buffers["actions"].append(np.squeeze(action))
-            buffers["rewards"].append(reward)
-            buffers["dones"].append(is_last_step or done)  # Use is_last_step for last step
-            buffers["uncertainty"].append(uncertainty)  # Add uncertainty data
-            buffers["env_states"].append(save_state)
-
-            # Create info with basic information including uncertainty
-            info = {"timestep": step_idx, "episode_id": episode_idx}
-            buffers["infos"].append(info)
-
-            # Create placeholder arrays for compatibility
-            buffers["probs"].append(0.0)  # Placeholder for action probabilities
-            buffers["renders"].append(render)
-
-        # Calculate episode metrics
-        episode_reward = sum(step[2] for step in trajectory)
-        episode_length = len(trajectory)
-        episode_rewards.append(episode_reward)
-        episode_lengths.append(episode_length)
-
-    for key in buffers:
-        if key == "renders":
-            buffers[key] = np.array(buffers[key])
-        else:
-            buffers[key] = np.array(buffers[key])
-
-    env_name_processed = process_env_name(env_name)
-    save_file_name = os.path.join(env_name_processed, f"{env_name_processed}_{exp_id}_{checkpoint_step}")
-    save_path = os.path.join("data", "saved_benchmarks", save_file_name)
-
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-    with open(save_path + ".npz", "wb") as f:
-        np.savez(
-            f,
-            obs=buffers["obs"],
-            actions=buffers["actions"],
-            rewards=buffers["rewards"],
-            dones=buffers["dones"],
-            infos=buffers["infos"],
-            probs=buffers["probs"],
-            renders=buffers["renders"],
-            uncertainty=buffers["uncertainty"],
-            env_states=buffers["env_states"],
-            episode_rewards=np.array(episode_rewards),
-            episode_lengths=np.array(episode_lengths),
-            additional_metrics={},
-        )
-
-    print(f"Saved {len(trajectories)} trajectories to consolidated file: {save_path}.npz")
-    return save_path + ".npz"
+    if mode:
+        return mode.strip().lower() not in {"live", "train", "training", "real"}
+    return os.environ.get("SIMULATE_TRAINING", "true").lower() == "true"
 
 
-def save_feedback_status(
-    trajectories: list[list[tuple[np.ndarray, np.ndarray, float, bool, float]]],
-    session_id: str,
-    phase: int,
-    status: str = "candidates_ready",
-) -> None:
-    """
-    Save feedback status with predicted rewards and uncertainties from trajectories.
+def _sanitize_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "-", str(value))[:120]
 
-    Args:
-        trajectories: List of trajectories containing (obs, action, reward, done, uncertainty) tuples
-        session_id: Session ID for the feedback status file
-        phase: Current training phase
-        status: Status to save (default: "candidates_ready")
-    """
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_int(value: Any, default: int | None) -> int | None:
+    if value is None or value == "":
+        return default
     try:
-        # Extract rewards and uncertainties from trajectories
-        all_rewards = []
-        all_uncertainties = []
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
 
-        for trajectory in trajectories:
-            if not trajectory:
-                continue
 
-            trajectory_rewards = []
-            trajectory_uncertainties = []
+def parse_live_options(query_params: Any, body: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    Collect live-learning options from the request (query params override the JSON body).
 
-            for step_data in trajectory:
-                if len(step_data) >= 5:
-                    # (obs, action, reward, done, uncertainty, ...)
-                    reward = step_data[2]
-                    uncertainty = step_data[4]
-                    trajectory_rewards.append(reward)
-                    trajectory_uncertainties.append(uncertainty)
+    Supported options (all optional):
+        compute_projections   - compute 2D projection + reward/uncertainty grid (visual interactive UI)
+        n_trajectories        - number of trajectories to collect per phase (default 10)
+        segment_length        - max steps per trajectory (default 200)
+        rl_steps_per_iteration- RL steps per phase (default 100K, env RLHFBLENDER_LIVE_RL_STEPS)
+        num_iterations        - planned number of retraining phases (default 5)
+        n_workers             - number of parallel rollout workers (default: auto)
+        init_from_checkpoint  - initialise the policy from the base experiment's checkpoint (default true)
+        vec_env_type          - "dummy" or "subproc" envs for RL training (env RLHFBLENDER_LIVE_VEC_ENV)
+        rl_hyperparams        - dict overriding the algorithm hyperparams (e.g. n_envs, n_steps, batch_size)
+    """
+    body = body or {}
+    config = body.get("feedbackModelConfig") if isinstance(body.get("feedbackModelConfig"), dict) else body
 
-            if trajectory_rewards:
-                # Use sum of rewards for trajectory total reward
-                trajectory_total_reward = sum(trajectory_rewards)
-                # Use mean uncertainty for trajectory uncertainty
-                trajectory_mean_uncertainty = np.mean(trajectory_uncertainties)
+    def pick(key: str) -> Any:
+        if key in query_params:
+            return query_params.get(key)
+        return config.get(key)
 
-                all_rewards.append(trajectory_total_reward)
-                all_uncertainties.append(trajectory_mean_uncertainty)
+    rl_hyperparams = config.get("rl_hyperparams")
+    vec_env_type = str(pick("vec_env_type") or os.environ.get("RLHFBLENDER_LIVE_VEC_ENV", DEFAULT_VEC_ENV_TYPE)).lower()
 
-        # Compute averages across all trajectories
-        avg_reward = np.mean(all_rewards) if all_rewards else 0.0
-        avg_uncertainty = np.mean(all_uncertainties) if all_uncertainties else 0.0
-
-        # Create feedback status data
-        feedback_status = {
-            "status": status,
-            "phase": phase,
-            "avg_predicted_reward": float(avg_reward),
-            "avg_uncertainty": float(avg_uncertainty),
-            "num_trajectories": len(trajectories),
-            "timestamp": time.time(),
-        }
-
-        # Ensure sessions directory exists
-        sessions_dir = Path(f"sessions/{session_id}")
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-
-        # Save feedback status
-        feedback_status_file = sessions_dir / "feedback_status.json"
-        with open(feedback_status_file, "w") as f:
-            json.dump(feedback_status, f, indent=2)
-
-        print(f"Saved feedback status: avg_reward={avg_reward:.3f}, avg_uncertainty={avg_uncertainty:.3f}")
-
-    except Exception as e:
-        print(f"Error saving feedback status: {e}")
+    return {
+        "compute_projections": _parse_bool(pick("compute_projections"), True),
+        "n_trajectories": max(1, _parse_int(pick("n_trajectories"), 10)),
+        "segment_length": max(1, _parse_int(pick("segment_length"), 200)),
+        "rl_steps_per_iteration": _parse_int(
+            pick("rl_steps_per_iteration"), _parse_int(os.environ.get("RLHFBLENDER_LIVE_RL_STEPS"), DEFAULT_RL_STEPS)
+        ),
+        "num_iterations": max(1, _parse_int(pick("num_iterations"), 5)),
+        "n_workers": _parse_int(pick("n_workers"), None),
+        "init_from_checkpoint": _parse_bool(pick("init_from_checkpoint"), True),
+        "vec_env_type": vec_env_type if vec_env_type in {"dummy", "subproc"} else DEFAULT_VEC_ENV_TYPE,
+        "rl_hyperparams": dict(rl_hyperparams) if isinstance(rl_hyperparams, dict) else None,
+    }
 
 
 def update_session_saved_paths(session: dict[str, Any], checkpoint_base_path: str) -> None:
     """Load saved model paths from the checkpoint state file and cache them on the session."""
+    import pickle
+
     state_path = f"{checkpoint_base_path}_state.pkl"
     session["last_saved_models"] = {}
     session["last_saved_agent"] = ""
@@ -241,298 +217,143 @@ def update_session_saved_paths(session: dict[str, Any], checkpoint_base_path: st
     )
 
 
-async def process_dynamic_rlhf_trajectories(env_name: str, exp_id: str, checkpoint_step: int) -> bool:
-    """
-    Process DynamicRLHF trajectories to generate videos, rewards, uncertainty, and thumbnails.
+def _select_reward_model(saved_models: dict[str, str]) -> tuple[str | None, str]:
+    """Pick the reward model checkpoint used for the projection grid predictions."""
+    if "unified" in saved_models and saved_models["unified"]:
+        path = saved_models["unified"]
+        basename = os.path.basename(path).lower()
+        if "multi-head" in basename or "multi_head" in basename:
+            return path, "multi-head"
+        return path, "unified"
+    if saved_models:
+        return list(saved_models.values())[0], "separate"
+    return None, "separate"
 
-    Args:
-        env_name: Environment name
-        exp_id: Experiment ID
-        checkpoint_step: Checkpoint step number
 
-    Returns:
-        True if processing was successful, False otherwise
-    """
+def resolve_pretrained_policy(experiment: Experiment, checkpoint: Any) -> str | None:
+    """Find the policy checkpoint the pre-recorded data of ``experiment``/``checkpoint`` came from."""
+    if checkpoint is None or not experiment.path:
+        return None
     try:
-        # Create a benchmark request dict similar to the format used in data_generation
-        benchmark_request = {
-            "env": env_name,
-            "checkpoint_step": checkpoint_step,
-        }
-
-        # Create the expected path structure for the benchmark data
-        env_name_processed = process_env_name(env_name)
-        benchmark_file = os.path.join(
-            "data", "saved_benchmarks", env_name_processed, f"{env_name_processed}_{exp_id}_{checkpoint_step}.npz"
-        )
-
-        # Check if benchmark file exists
-        if not os.path.exists(benchmark_file):
-            print(f"Benchmark file not found: {benchmark_file}")
-            return False
-
-        print(f"Processing benchmark file: {benchmark_file}")
-
-        # Create the request and call the processing function
-        requests = [benchmark_request]
-        benchmarked_experiments = [exp_id]
-
-        # Call the existing processing function
-        await _process_benchmark_data(requests, benchmarked_experiments)
-
-        print(f"Successfully processed DynamicRLHF trajectories for {env_name}_{exp_id}_{checkpoint_step}")
-        return True
-
-    except Exception as e:
-        print(f"Error processing DynamicRLHF trajectories: {e}")
-        import traceback
-
-        traceback.print_exc()
-        return False
+        checkpoint_int = int(float(checkpoint))
+    except (TypeError, ValueError):
+        return None
+    candidate = os.path.join(experiment.path, f"rl_model_{checkpoint_int}_steps.zip")
+    if os.path.isfile(candidate):
+        return candidate
+    checkpoints = [_parse_int(c, None) for c in (experiment.checkpoint_list or [])]
+    checkpoints = [c for c in checkpoints if c is not None]
+    if checkpoints and checkpoint_int == max(checkpoints):
+        final_model = os.path.join(experiment.path, f"{experiment.env_id}.zip")
+        if os.path.isfile(final_model):
+            return final_model
+    return None
 
 
-async def generate_dynamic_rlhf_projections(env_name: str, exp_id: str, checkpoint_step: int) -> bool:
+async def ensure_live_experiment(base_exp: Experiment, training_session_id: str) -> Experiment:
     """
-    Generate projections and uncertainty maps for DynamicRLHF visualization.
+    Get (or create) the per-session experiment that live-learning data is written to.
 
-    Args:
-        env_name: Environment name
-        exp_id: Experiment ID
-        checkpoint_step: Checkpoint step number
-
-    Returns:std
-        True if generation was successful, False otherwise
+    Writing new checkpoints into the shared, pre-recorded experiment would pollute its checkpoint
+    list and data directories for every other participant (and collide between parallel sessions).
     """
+    if str(base_exp.path or "").startswith("dynamic_rlhf_models/"):
+        return base_exp  # already a session-specific experiment (e.g. created via the DynamicRLHF modal)
 
-    try:
-        # Get experiment from database to find the correct experiment name
-        exp: Experiment = await db_handler.get_single_entry(database, Experiment, key=exp_id)
-        if not exp:
-            print(f"Could not find experiment with ID: {exp_id}")
-            return False
-
-        experiment_name = exp.exp_name
-        env_name_processed = process_env_name(env_name)
-
-        # Path to episode data
-        episode_path = os.path.join("data", "episodes", env_name_processed, f"{env_name_processed}_{exp_id}_{checkpoint_step}")
-
-        # Check if episode data exists
-        if not os.path.exists(episode_path):
-            print(f"Episode data not found: {episode_path}")
-            return False
-
-        print(f"Generating projections for experiment {experiment_name}, checkpoint {checkpoint_step}")
-
-        # 1. Generate projections (using PCA as default for consistency)
-        projection_cmd = [
-            sys.executable,
-            "rlhfblender/projections/generate_projections.py",
-            "--experiment-name",
-            experiment_name,
-            "--checkpoint",
-            str(checkpoint_step),
-            "--projection-method",
-            "PCA",
-            "--compute-inverse",
-            "--auto-grid-range",
-            "--no-feature",
-            "--no-transition",
-            "--no-clustering",
-            "--joint-projection-path",
-            "data/saved_projections/joint/metaworld-sweep-into-v3_1_joint_PCA_0_1000000_metadata.json",
-        ]
-
-        print(f"Running projection generation: {' '.join(projection_cmd)}")
-        projection_result = subprocess.run(projection_cmd, capture_output=True, text=True, timeout=120)  # 2 minute timeout
-
-        print("STDOUT:\n", projection_result.stdout)
-        print("STDERR:\n", projection_result.stderr)
-
-        if projection_result.returncode != 0:
-            print(f"Projection generation failed: {projection_result.stderr}")
-            return False
-
-        print("Projection generation completed successfully")
-
-        # 2. Generate reward and uncertainty predictions
-        # We need to find the DynamicRLHF session that contains this experiment
-        session = None
-        for sid, sess_data in active_rlhf_sessions.items():
-            if str(sess_data.get("experiment_id")) == str(exp_id):
-                session = sess_data
-                break
-
-        if session:
-            # Get saved model paths from the session
-            saved_models = session.get("last_saved_models", {})
-            saved_agent = session.get("last_saved_agent", "")
-
-            if saved_models and saved_agent:
-                # Find the projection file that was just created
-                # The projection script uses the format: {env_name_processed}_{db_experiment.id}_{checkpoint_step}_{projection_method}
-                projection_file = os.path.join(
-                    "data", "saved_projections", f"{env_name_processed}_{exp_id}_{checkpoint_step}_PCA.json"
-                )
-
-                # Use the first available reward model (for separate models) or the unified model
-                reward_model_path = None
-                reward_model_type = "separate"
-                if "unified" in saved_models:
-                    reward_model_path = saved_models["unified"]
-                    if reward_model_path:
-                        basename = os.path.basename(reward_model_path).lower()
-                        if "_unified_" in basename:
-                            reward_model_type = "unified"
-                        elif "multi-head" in basename or "multi_head" in basename:
-                            reward_model_type = "multi-head"
-                        else:
-                            reward_model_type = "unified"
-                elif saved_models:
-                    # Take the first available model for separate models
-                    reward_model_path = list(saved_models.values())[0]
-                    reward_model_type = "separate"
-
-                print("Checking required files for prediction:")
-                print(
-                    f"  Reward model: {reward_model_path} (exists: {os.path.exists(reward_model_path) if reward_model_path else False})"
-                )
-                print(f"  Policy model: {saved_agent} (exists: {os.path.exists(saved_agent)})")
-                print(f"  Projection file: {projection_file} (exists: {os.path.exists(projection_file)})")
-                print(f"  Episode path: {episode_path} (exists: {os.path.exists(episode_path)})")
-
-                if (
-                    reward_model_path
-                    and os.path.exists(reward_model_path)
-                    and os.path.exists(saved_agent)
-                    and os.path.exists(projection_file)
-                    and os.path.exists(episode_path)
-                ):
-                    # Generate reward and uncertainty predictions
-                    prediction_cmd = [
-                        sys.executable,
-                        "rlhfblender/projections/predict_reward_and_uncertainty.py",
-                        "--experiment-name",
-                        experiment_name,
-                        "--reward-model",
-                        reward_model_path,
-                        "--output-dir",
-                        "data/saved_projections",
-                        "--policy-algorithm",
-                        exp.algorithm.lower(),
-                        "--policy-model",
-                        saved_agent,
-                        "--projection-data",
-                        projection_file,
-                        "--episode-path",
-                        episode_path,
-                        "--reward-model-type",
-                        reward_model_type,
-                    ]
-
-                    state_file_path = session.get("last_saved_state")
-                    if state_file_path and os.path.exists(state_file_path):
-                        prediction_cmd.extend(["--state-file", state_file_path])
-
-                    print(f"Running reward/uncertainty prediction: {' '.join(prediction_cmd)}")
-                    prediction_result = subprocess.run(
-                        prediction_cmd, capture_output=True, text=True, timeout=180  # 3 minute timeout
-                    )
-                    print("STDOUT:\n", prediction_result.stdout)
-                    print("STDERR:\n", prediction_result.stderr)
-
-                    if prediction_result.returncode != 0:
-                        print(f"Reward/uncertainty prediction failed: {prediction_result.stderr}")
-                        return True  # Still consider successful since projections were generated
-
-                    print("Reward/uncertainty prediction completed successfully")
-                    return True
-                else:
-                    print("Some required files not found - skipping reward/uncertainty prediction")
-                    return True
-            else:
-                print("No saved models found for reward/uncertainty prediction")
-                return True  # Still consider successful since projections were generated
-        else:
-            print("DynamicRLHF session not found - skipping reward/uncertainty prediction")
-            return True  # Still consider successful since projections were generated
-
-    except subprocess.TimeoutExpired:
-        print("Projection generation timed out")
-        return False
-    except Exception as e:
-        print(f"Error generating projections: {e}")
-        import traceback
-
-        traceback.print_exc()
-        return False
+    live_name = f"{base_exp.exp_name}-live-{_sanitize_name(training_session_id)}"
+    await register_experiment(
+        exp_name=live_name,
+        env_id=base_exp.env_id,
+        env_kwargs=(base_exp.environment_config or {}).get("env_kwargs", {}),
+        path=f"dynamic_rlhf_models/{_sanitize_name(training_session_id)}",
+        algorithm=base_exp.algorithm,
+        framework=base_exp.framework,
+        project=LIVE_PROJECT,
+        exp_kwargs={"demo_gen_environment_config": base_exp.demo_gen_environment_config or {}},
+    )
+    return await db_handler.get_single_entry(database, Experiment, key=live_name, key_column="exp_name")
 
 
 async def initialize_dynamic_rlhf_session(
-    session_id: str, experiment_id: str, num_iterations: int = 5, resume_from_checkpoint: int = None
+    session_id: str,
+    experiment_id: str,
+    num_iterations: int = 5,
+    resume_from_checkpoint: int = None,
+    pretrained_policy_path: str | None = None,
+    rl_steps_per_iteration: int | None = None,
+    n_feedback_per_iteration: int = 10,
+    rl_hyperparams: dict[str, Any] | None = None,
+    vec_env_type: str | None = None,
 ) -> dict[str, Any]:
     """
     Initialize a DynamicRLHF session for the given experiment.
     Returns the session data or raises an exception if initialization fails.
+
+    The (slow) construction of environments/models runs in a worker thread so that the server stays
+    responsive.
     """
-    # Get experiment from database
     exp: Experiment = await db_handler.get_single_entry(database, Experiment, key=experiment_id)
     if exp is None:
         raise ValueError("No experiment found")
 
-    # Create ExperimentManager for proper hyperparameter loading
-    exp_manager = ExperimentManager(
-        args=SimpleNamespace(),
-        algo=exp.algorithm.lower(),
-        env_id=exp.env_id,
-        log_folder=f"dynamic_rlhf_models/{session_id}",
-        # trained_agent="data/pretrained_policies/rl_model_50000_steps.zip" # optional: path to pretrained policy
-    )
+    session_folder = f"dynamic_rlhf_models/{_sanitize_name(session_id)}"
+    env_kwargs = (exp.environment_config or {}).get("env_kwargs", {})
 
-    # Get hyperparameters and total timesteps from ExperimentManager
-    hyperparams = exp_manager.get_hyperparam_config_for_algo()
-    total_timesteps = exp_manager.n_timesteps if exp_manager.n_timesteps > 0 else hyperparams.get("n_timesteps", 1000000)
+    def _build() -> DynamicRLHF:
+        # Create ExperimentManager for proper hyperparameter loading
+        exp_manager = ExperimentManager(
+            args=SimpleNamespace(),
+            algo=exp.algorithm.lower(),
+            env_id=exp.env_id,
+            log_folder=session_folder,
+            trained_agent=pretrained_policy_path or "",
+            # "subproc" parallelises env stepping during RL training (useful for many/slow envs)
+            vec_env_type=vec_env_type or os.environ.get("RLHFBLENDER_LIVE_VEC_ENV", DEFAULT_VEC_ENV_TYPE),
+            # Optional overrides of the algorithm hyperparams (e.g. n_envs / n_steps / batch_size)
+            hyperparams=effective_rl_hyperparams(exp.algorithm, rl_hyperparams),
+        )
 
-    # Calculate RL steps per iteration based on total timesteps and number of iterations
-    rl_steps_per_iteration = total_timesteps // num_iterations
+        # Get hyperparameters and total timesteps from ExperimentManager
+        hyperparams = exp_manager.get_hyperparam_config_for_algo()
+        total_timesteps = exp_manager.n_timesteps if exp_manager.n_timesteps > 0 else hyperparams.get("n_timesteps", 1000000)
+        rl_steps = rl_steps_per_iteration if rl_steps_per_iteration is not None else int(total_timesteps) // num_iterations
 
-    # Get algorithm and environment configuration from experiment
-    env_kwargs = exp.environment_config.get("env_kwargs", {})
+        return DynamicRLHF(
+            oracle=None,  # No oracle for human feedback
+            env_name=exp.env_id,
+            env_kwargs=env_kwargs,
+            algorithm=exp.algorithm,
+            feedback_types=["evaluative", "comparative", "demonstrative", "descriptive"],
+            nr_of_iterations=num_iterations,
+            n_feedback_per_iteration=n_feedback_per_iteration,
+            feedback_buffer_size=1000,
+            rl_steps_per_iteration=rl_steps,
+            reward_training_epochs=10,
+            device="cpu",
+            num_ensemble_models=4,
+            initial_feedback_count=10,
+            seed=42,
+            exp_manager=exp_manager,
+        )
 
-    # Initialize DynamicRLHF with ExperimentManager and calculated parameters
-    drlhf = DynamicRLHF(
-        oracle=None,  # No oracle for human feedback
-        env_name=exp.env_id,
-        env_kwargs=env_kwargs,
-        algorithm=exp.algorithm,
-        feedback_types=["evaluative", "comparative", "demonstrative", "corrective", "descriptive"],
-        nr_of_iterations=num_iterations,
-        n_feedback_per_iteration=10,
-        feedback_buffer_size=1000,
-        rl_steps_per_iteration=rl_steps_per_iteration,
-        reward_training_epochs=10,
-        device="cpu",
-        num_ensemble_models=4,
-        initial_feedback_count=10,
-        seed=42,
-        exp_manager=exp_manager,
-    )
-
-    # Load existing models if resuming from a checkpoint
     has_initial_data = False
+    drlhf = None
     if resume_from_checkpoint is not None and resume_from_checkpoint > 0:
         print(f"Attempting to resume from checkpoint {resume_from_checkpoint}")
-        loaded_drlhf = await load_full_checkpoint(session_id, exp, resume_from_checkpoint)
-        if loaded_drlhf is not None:
-            drlhf = loaded_drlhf  # Replace the fresh instance with the loaded one
+        drlhf = await load_full_checkpoint(session_id, exp, resume_from_checkpoint)
+        if drlhf is not None:
             has_initial_data = True
             print(f"Successfully loaded complete DynamicRLHF state from checkpoint {resume_from_checkpoint}")
         else:
             print(f"Warning: Could not load checkpoint {resume_from_checkpoint}, starting fresh")
-    else:
-        print("Starting with fresh untrained models")
 
-    # Create session data
+    if drlhf is None:
+        if pretrained_policy_path:
+            print(f"Initializing live learning policy from {pretrained_policy_path}")
+        else:
+            print("Starting with fresh untrained models")
+        drlhf = await asyncio.to_thread(_build)
+
     session_data = {
         "drlhf": drlhf,
         "experiment_id": exp.id,
@@ -542,10 +363,11 @@ async def initialize_dynamic_rlhf_session(
         "created_at": time.time(),
         "phase": resume_from_checkpoint if resume_from_checkpoint is not None else 0,
         "training_step": resume_from_checkpoint if resume_from_checkpoint is not None else 0,
-        "save_path": f"dynamic_rlhf_models/{session_id}",
+        "save_path": session_folder,
         "session_id": session_id,
         "has_initial_data": has_initial_data,
         "resume_from_checkpoint": resume_from_checkpoint,
+        "pretrained_policy_path": pretrained_policy_path,
     }
 
     if has_initial_data and resume_from_checkpoint is not None:
@@ -568,11 +390,6 @@ async def load_full_checkpoint(session_id: str, experiment: Experiment, checkpoi
         Loaded DynamicRLHF instance or None if loading failed
     """
     try:
-        from types import SimpleNamespace
-
-        from multi_type_feedback.dynamic_rlhf_human import DynamicRLHF
-        from train_baselines.exp_manager import ExperimentManager
-
         # Construct the checkpoint path - this should match where save() puts the files
         checkpoint_path = f"dynamic_rlhf_models/{session_id}_checkpoint_{checkpoint}"
 
@@ -582,28 +399,34 @@ async def load_full_checkpoint(session_id: str, experiment: Experiment, checkpoi
 
         print(f"Loading DynamicRLHF checkpoint from: {checkpoint_path}")
 
-        # Create ExperimentManager for the loaded instance (same as in initialization)
-        exp_manager = ExperimentManager(
-            args=SimpleNamespace(),
-            algo=experiment.algorithm.lower(),
-            env_id=experiment.env_id,
-            log_folder=f"dynamic_rlhf_models/{session_id}",
-        )
+        def _load():
+            # Create ExperimentManager for the loaded instance (same as in initialization)
+            exp_manager = ExperimentManager(
+                args=SimpleNamespace(),
+                algo=experiment.algorithm.lower(),
+                env_id=experiment.env_id,
+                log_folder=f"dynamic_rlhf_models/{session_id}",
+            )
+            # Use the existing load method
+            return DynamicRLHF.load(load_path=checkpoint_path, oracle=None, exp_manager=exp_manager)
 
-        # Use the existing load method
-        drlhf = DynamicRLHF.load(
-            load_path=checkpoint_path, oracle=None, exp_manager=exp_manager  # No oracle for human feedback
-        )
-
+        drlhf = await asyncio.to_thread(_load)
         print(f"Successfully loaded DynamicRLHF checkpoint {checkpoint}")
         return drlhf
 
     except Exception as e:
         print(f"Error loading DynamicRLHF checkpoint: {e}")
-        import traceback
-
         traceback.print_exc()
         return None
+
+
+@router.get("/config", response_model=dict[str, Any])
+async def get_dynamic_rlhf_config():
+    """Server-side defaults for the live learning loop (used by the UI to pick the training mode)."""
+    return {
+        "simulate_training": is_simulation_mode(),
+        "default_rollout_workers": pipeline.default_num_rollout_workers(10),
+    }
 
 
 @router.post("/start_dynamic_rlhf_training", response_model=dict[str, Any])
@@ -613,8 +436,7 @@ async def start_dynamic_rlhf_training(request: Request):
     Only available when SIMULATE_TRAINING=false for actual training.
     """
     # Check if we're in actual training mode (not simulation)
-    simulate_training = os.environ.get("SIMULATE_TRAINING", "true").lower() == "true"
-    if simulate_training:
+    if is_simulation_mode():
         return JSONResponse(
             status_code=403, content={"status": "error", "message": "DynamicRLHF training not available in simulation mode"}
         )
@@ -705,6 +527,7 @@ async def start_dynamic_rlhf_training(request: Request):
         # Initialize DynamicRLHF session using the helper function
         session_data = await initialize_dynamic_rlhf_session(session_id, str(exp.id), num_iterations, resume_from_checkpoint)
         session_data["experiment_name"] = experiment_name  # Add experiment name for tracking
+        session_data["options"] = parse_live_options({}, {"num_iterations": num_iterations})
 
         # Store the active session
         active_rlhf_sessions[session_id] = session_data
@@ -725,8 +548,6 @@ async def start_dynamic_rlhf_training(request: Request):
         )
 
     except Exception as e:
-        import traceback
-
         error_msg = f"Error starting DynamicRLHF training: {e!s}\n{traceback.format_exc()}"
         print(error_msg)
 
@@ -744,208 +565,227 @@ class FeedbackItem(BaseModel):
     metadata: dict[str, Any] = {}
 
 
-async def run_training_iteration_background(
-    session_id: str, experiment_id: str, phase: int, active_rlhf_sessions: dict
-) -> None:
-    """
-    Background task that performs the actual training iteration work.
-    Updates session status as it progresses.
-    """
-    try:
-        session = active_rlhf_sessions[session_id]
-        session["status"] = "training"
+async def _ensure_session_initialized(session: dict[str, Any]) -> None:
+    """Lazily create the DynamicRLHF instance for sessions registered by ``/train_iteration``."""
+    if session.get("drlhf") is not None:
+        return
+    init = session["pending_init"]
+    session["status"] = "initializing"
+    session_data = await initialize_dynamic_rlhf_session(
+        session["session_id"],
+        str(init["experiment_id"]),
+        num_iterations=init["num_iterations"],
+        pretrained_policy_path=init.get("pretrained_policy_path"),
+        rl_steps_per_iteration=init.get("rl_steps_per_iteration"),
+        n_feedback_per_iteration=init.get("n_trajectories", 10),
+        rl_hyperparams=init.get("rl_hyperparams"),
+        vec_env_type=init.get("vec_env_type"),
+    )
+    # Keep the live bookkeeping (phase, status, options, ...) and add the initialized objects
+    for key, value in session_data.items():
+        if key not in {"phase", "training_step", "status", "session_id"}:
+            session[key] = value
+    session.pop("pending_init", None)
 
-        # Get the DynamicRLHF instance and experiment info
+
+async def _add_checkpoint_to_experiment(exp_id: int, checkpoint_step: int) -> Experiment:
+    exp: Experiment = await db_handler.get_single_entry(database, Experiment, key=exp_id)
+    existing_checkpoints = list(exp.checkpoint_list or [])
+    existing_values = {_parse_int(c, None) for c in existing_checkpoints}
+    if checkpoint_step not in existing_values:
+        existing_checkpoints.append(checkpoint_step)
+        existing_checkpoints.sort(key=lambda c: _parse_int(c, 0))
+        await db_handler.update_entry(database, Experiment, key=exp_id, data={"checkpoint_list": existing_checkpoints})
+        print(f"Added checkpoint {checkpoint_step} to experiment {exp_id}")
+        exp = await db_handler.get_single_entry(database, Experiment, key=exp_id)
+    return exp
+
+
+async def run_training_iteration_background(session_id: str, phase: int) -> None:
+    """
+    Background task that performs one live-learning iteration:
+
+        load feedback -> train reward models -> train RL agent -> collect trajectories (parallel)
+        -> uncertainty (batched) -> [projection + reward/uncertainty grid, only if needed]
+
+    All blocking work runs in worker threads/processes so the event loop stays responsive.
+    Updates the session status as it progresses.
+    """
+    session = active_rlhf_sessions[session_id]
+    timings: dict[str, float] = {}
+    session["timings"] = timings
+    session["progress_detail"] = {}
+    t_total = time.time()
+
+    def _stage(name: str) -> float:
+        session["status"] = name
+        return time.time()
+
+    try:
+        options = session.get("options") or parse_live_options({}, {})
+        n_trajectories = options["n_trajectories"]
+        n_workers = options["n_workers"] or pipeline.default_num_rollout_workers(n_trajectories)
+
+        # Warm up worker processes as early as possible, so their start-up (imports, env construction)
+        # overlaps with session initialization and reward/RL training.
+        init_info = session.get("pending_init") or {}
+        existing_drlhf = session.get("drlhf")
+        env_name = session.get("env_name") or init_info.get("env_id")
+        if existing_drlhf is not None:
+            env_kwargs, env_seed = dict(existing_drlhf.env_kwargs or {}), existing_drlhf.seed
+        else:
+            env_kwargs, env_seed = dict(init_info.get("env_kwargs") or session.get("env_kwargs") or {}), 42
+        if env_name:
+            pipeline.warmup_rollout_workers(env_name, env_kwargs, env_seed, n_workers)
+        if options["compute_projections"]:
+            pipeline.warmup_projection_worker()
+
+        t = _stage("initializing") if session.get("drlhf") is None else time.time()
+        await _ensure_session_initialized(session)
+        timings["initialization"] = time.time() - t
+
         drlhf = session["drlhf"]
         exp_id = session["experiment_id"]
         env_name = session["env_name"]
-
-        # Calculate checkpoint step based on current phase
         checkpoint_step = phase
+        progress = session["progress_detail"]
 
-        # Check session state
-        has_initial_data = session.get("has_initial_data", False)
-        has_feedback = any(len(drlhf.feedback_buffers[ft]) > 0 for ft in drlhf.feedback_types)
-
-        print(f"Background training: phase={phase}, has_initial_data={has_initial_data}, has_feedback={has_feedback}")
-
-        if phase == 0:
-            # Initial data collection with untrained models
-            session["status"] = "collecting_initial_data"
-            print("Initial data collection: Collecting trajectories with untrained models...")
-            trajectories, initial_states = drlhf.collect_trajectories(
-                n_trajectories=drlhf.initial_feedback_count,
-                render=True,
-                segment_length=200,
-            )
-
-            # Save trajectories to data directory
-            save_path = save_trajectories_to_data_dir(
-                trajectories=trajectories,
-                initial_states=initial_states,
-                env_name=env_name,
-                exp_id=str(exp_id),
-                checkpoint_step=checkpoint_step,
-            )
-
-            print(f"Saved initial trajectories to: {save_path}")
-
-            # Save feedback status with predicted rewards and uncertainties for initial data
-            save_feedback_status(trajectories=trajectories, session_id=session_id, phase=phase, status="candidates_ready")
-
-            # Save initial (untrained) models using projection-compatible paths
-            session["status"] = "saving_models"
-            print("Saving initial (untrained) models for checkpoint 0")
-            checkpoint_save_path = f"dynamic_rlhf_models/{session_id}_checkpoint_{checkpoint_step}"
-            drlhf.save(checkpoint_save_path, checkpoint_step, str(exp_id))
-            update_session_saved_paths(session, checkpoint_save_path)
-            print(f"Saved initial models to projection-compatible paths for checkpoint {checkpoint_step}")
-
-            # Mark that initial data has been collected
-            session["has_initial_data"] = True
-
-        else:
-            # Training iteration
-            print(f"Phase {phase}: Starting training iteration...")
-
+        if phase > 0:
             # Step 1: Load and integrate human feedback from UI
-            session["status"] = "loading_feedback"
-            print("Loading processed feedback using DynamicRLHF infrastructure...")
-
-            dynamic_rlhf_dir = f"sessions/{session_id}"
-            dynamic_rlhf_file_prefix = os.path.join(dynamic_rlhf_dir, "dynamic_rlhf_feedback_")
-            dynamic_rlhf_files = [f for f in os.listdir(dynamic_rlhf_dir) if f.startswith("dynamic_rlhf_feedback_")]
-            if not dynamic_rlhf_files:
-                print("No DynamicRLHF format feedback files found.")
-                session["status"] = "error"
-                session["error"] = "No feedback files found"
-                return
-
-            for dynamic_rlhf_file in dynamic_rlhf_files:
-                print(f"Found DynamicRLHF format feedback file: {dynamic_rlhf_file}")
-
-                try:
-                    stats = drlhf.load_feedback_dataset(dynamic_rlhf_file_prefix)
-                    print(f"Feedback integration stats: {stats}")
-                except Exception as e:
-                    print(f"Error loading DynamicRLHF feedback: {e}")
+            t = _stage("loading_feedback")
+            feedback_dir = f"sessions/{session.get('feedback_session_id') or session_id}"
+            try:
+                stats = await asyncio.to_thread(pipeline.load_feedback_for_phase, drlhf, feedback_dir, phase)
+                print(f"Feedback integration stats: {stats}")
+            except Exception as e:
+                print(f"Error loading DynamicRLHF feedback: {e}")
+                traceback.print_exc()
+            timings["loading_feedback"] = time.time() - t
 
             # Step 2: Train reward models with collected feedback
-            session["status"] = "training_reward_models"
-            print("Training reward models with collected feedback...")
-            try:
-                reward_metrics = drlhf.train_reward_models()
-                print(f"Reward model training completed. Metrics: {reward_metrics}")
-            except Exception as e:
-                import traceback
+            if pipeline.has_feedback(drlhf):
+                t = _stage("training_reward_models")
+                try:
+                    reward_metrics = await asyncio.to_thread(drlhf.train_reward_models)
+                    print(f"Reward model training completed. Metrics: {reward_metrics}")
+                except Exception as e:
+                    print(f"Warning: Reward model training failed: {e}")
+                    traceback.print_exc()
+                timings["training_reward_models"] = time.time() - t
+            else:
+                print("Warning: no feedback available yet - skipping reward model training")
 
-                print(f"Warning: Reward model training failed: {e}")
-                traceback.print_exc()
-                reward_metrics = {}
-
-            # Step 3: Train RL agent with updated reward models
-            session["status"] = "training_rl_agent"
-            print("Training RL agent with updated reward models...")
-            try:
-                # Calculate RL training steps for this iteration
+            # Step 3: Train RL agent with updated reward models (only the per-phase budget)
+            t = _stage("training_rl_agent")
+            rl_steps = options["rl_steps_per_iteration"]
+            if rl_steps is None:
                 rl_steps = drlhf.rl_steps_per_iteration
-
-                # Train the RL agent
-                if drlhf.exp_manager:
-                    drlhf.exp_manager.learn(drlhf.rl_agent)
-                else:
-                    drlhf.rl_agent.learn(
-                        total_timesteps=rl_steps,
-                        reset_num_timesteps=False,
-                    )
-                print("RL agent training completed")
+            try:
+                await asyncio.to_thread(pipeline.train_rl_agent, drlhf, rl_steps, progress)
+                print(f"RL agent training completed ({rl_steps} steps)")
             except Exception as e:
                 print(f"Warning: RL agent training failed: {e}")
+                traceback.print_exc()
+            timings["training_rl_agent"] = time.time() - t
 
-            # Step 4: Collect new trajectories with trained agent
-            session["status"] = "collecting_trajectories"
-            print("Collecting new trajectories with trained agent...")
-            trajectories, initial_states = drlhf.collect_trajectories(
-                n_trajectories=drlhf.n_feedback_per_iteration,
-                render=True,
-                segment_length=200,
-            )
+        # Step 4: Save the policy for the rollout workers, then collect trajectories in parallel while
+        # the full checkpoint (reward models, feedback buffers, state) is written concurrently.
+        t = _stage("saving_checkpoint")
+        rollout_policy_path = os.path.join(session["save_path"], f"rollout_policy_{checkpoint_step}.zip")
+        rollout_policy_path = await asyncio.to_thread(pipeline.save_rollout_policy, drlhf, rollout_policy_path)
+        timings["saving_rollout_policy"] = time.time() - t
 
-            # Save new trajectories to data directory
-            save_path = save_trajectories_to_data_dir(
-                trajectories=trajectories,
-                initial_states=initial_states,
-                env_name=env_name,
-                exp_id=str(exp_id),
-                checkpoint_step=checkpoint_step,
-            )
-
-        print(f"Saved trajectories to: {save_path}")
-
-        # Save feedback status with predicted rewards and uncertainties
-        save_feedback_status(trajectories=trajectories, session_id=session_id, phase=phase, status="candidates_ready")
-
-        # Store common session info
-        session["last_trajectories_path"] = save_path
-        session["last_checkpoint_step"] = checkpoint_step
-
-        # Save full DynamicRLHF checkpoint for resumption capability
-        session["status"] = "saving_checkpoint"
+        t = _stage("collecting_trajectories" if phase > 0 else "collecting_initial_data")
+        output_name = pipeline.output_name_for(env_name, exp_id, checkpoint_step)
         checkpoint_save_path = f"dynamic_rlhf_models/{session_id}_checkpoint_{checkpoint_step}"
-        drlhf.save(checkpoint_save_path, checkpoint_step, str(exp_id))
-        update_session_saved_paths(session, checkpoint_save_path)
-        print(f"Saved full DynamicRLHF checkpoint to: {checkpoint_save_path}")
 
-        # Process trajectories to generate videos, rewards, uncertainty files, and thumbnails
-        session["status"] = "processing_trajectories"
-        processing_success = await process_dynamic_rlhf_trajectories(
-            env_name=env_name, exp_id=str(exp_id), checkpoint_step=checkpoint_step
+        async def _save_checkpoint() -> float:
+            t_save = time.time()
+            await asyncio.to_thread(drlhf.save, checkpoint_save_path, checkpoint_step, str(exp_id))
+            return time.time() - t_save
+
+        episodes, timings["saving_checkpoint"] = await asyncio.gather(
+            asyncio.to_thread(
+                pipeline.collect_live_episodes,
+                drlhf,
+                rollout_policy_path,
+                output_name,
+                n_trajectories,
+                options["segment_length"],
+                1000 * (phase + 1),
+                n_workers,
+                progress,
+            ),
+            _save_checkpoint(),
         )
+        timings["collecting_trajectories"] = time.time() - t
+        update_session_saved_paths(session, checkpoint_save_path)
+        if not episodes:
+            raise RuntimeError("No trajectories were collected")
 
-        if processing_success:
-            print("Successfully processed trajectories for visualization")
+        # Step 5: Reward model uncertainty for every step, in one batched pass
+        t = _stage("computing_uncertainty")
+        avg_reward, avg_uncertainty = await asyncio.to_thread(pipeline.write_uncertainties, drlhf, episodes, output_name)
+        timings["computing_uncertainty"] = time.time() - t
 
-            # Generate projections and uncertainty maps for visualization
-            session["status"] = "generating_projections"
-            projection_success = await generate_dynamic_rlhf_projections(
-                env_name=env_name, exp_id=str(exp_id), checkpoint_step=checkpoint_step
-            )
+        pipeline.write_feedback_status(session_id, phase, "candidates_ready", avg_reward, avg_uncertainty, len(episodes))
+        session["last_trajectories_path"] = os.path.join("data", "episodes", output_name)
+        session["last_checkpoint_step"] = checkpoint_step
+        session["has_initial_data"] = True
+        session["results"] = {
+            "avg_reward": avg_reward,
+            "avg_uncertainty": avg_uncertainty,
+            "num_trajectories": len(episodes),
+        }
 
-            if projection_success:
-                print("Successfully generated projections and uncertainty maps")
-            else:
-                print("Warning: Failed to generate projections and uncertainty maps")
-        else:
-            print("Warning: Failed to process trajectories for visualization")
-
-        # Add the new checkpoint to the experiment's checkpoint list if it's not there
-        if checkpoint_step > 0:
+        # Step 6: 2D projection + reward/uncertainty grid, only needed by the visual interactive UI
+        if options["compute_projections"]:
+            t = _stage("generating_projections")
+            reward_model_path, reward_model_type = _select_reward_model(session.get("last_saved_models") or {})
             exp: Experiment = await db_handler.get_single_entry(database, Experiment, key=exp_id)
-            existing_checkpoints = exp.checkpoint_list if exp.checkpoint_list else []
-            if checkpoint_step not in existing_checkpoints:
-                existing_checkpoints.append(checkpoint_step)
-                existing_checkpoints.sort()
-                await db_handler.update_entry(
-                    database,
-                    Experiment,
-                    key=exp_id,
-                    data={"checkpoint_list": existing_checkpoints},
-                )
-                print(f"Added checkpoint {checkpoint_step} to experiment {exp_id}")
+            base_experiment_id = session.get("base_experiment_id")
+            job = {
+                "experiment_name": exp.exp_name,
+                "experiment_id": exp_id,
+                "env_id": env_name,
+                "checkpoint_step": checkpoint_step,
+                "projection_method": "PCA",
+                "joint_projection_path": resolve_joint_projection_path(env_name, base_experiment_id or exp_id, "PCA"),
+                "reward_model_path": reward_model_path,
+                "reward_model_type": reward_model_type,
+                "policy_model_path": session.get("last_saved_agent"),
+                "policy_algorithm": str(exp.algorithm).lower(),
+                "state_file": session.get("last_saved_state"),
+            }
+            projection_result = await pipeline.run_projection_job_async(job)
+            if projection_result.get("error"):
+                print(f"Warning: projection generation incomplete: {projection_result['error']}")
+            timings["generating_projections"] = time.time() - t
+            timings.update({f"projection_{k}": v for k, v in (projection_result.get("timings") or {}).items()})
 
-        # Mark training as completed
+        # Step 7: Publish the new checkpoint
+        exp = await _add_checkpoint_to_experiment(exp_id, checkpoint_step)
+        session["experiment"] = exp.model_dump()
+
+        timings["total"] = time.time() - t_total
         session["status"] = "completed"
         session["completed_at"] = time.time()
-        print(f"Training iteration {phase} completed successfully")
+        print(f"Training iteration {phase} completed in {timings['total']:.1f}s. Timings: " f"{ {k: round(v, 1) for k, v in timings.items()} }")
 
     except Exception as e:
         # Mark training as failed
         session["status"] = "error"
         session["error"] = str(e)
-        import traceback
+        timings["total"] = time.time() - t_total
+        print(f"Error in background training iteration: {e!s}\n{traceback.format_exc()}")
 
-        error_msg = f"Error in background training iteration: {e!s}\n{traceback.format_exc()}"
-        print(error_msg)
+
+async def _read_request_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+        return body if isinstance(body, dict) else {}
+    except Exception:
+        return {}
 
 
 @router.post("/train_iteration", response_model=dict[str, Any])
@@ -953,16 +793,22 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
     """
     Performs a training iteration using DynamicRLHF with human feedback.
 
-    Args:
-        request: The HTTP request
+    Query parameters:
+        session_id          - training session key (stable across the phases of one live loop)
+        experiment_id       - experiment the current data belongs to (base experiment on first call)
+        phase               - iteration index (0 = initial collection, 1+ = retraining)
+        mode                - "live" or "simulated" (default: SIMULATE_TRAINING env var)
+        feedback_session_id - logger session whose submitted feedback should be used (default: session_id)
+        base_checkpoint     - checkpoint of the pre-recorded data the loop starts from (initial policy)
+        + live options, see ``parse_live_options`` (may also be sent as JSON body)
 
     Returns:
         JSON response with submission status
     """
-    # Get session_id, experiment_id, and phase from query parameters
-    session_id = request.query_params.get("session_id", None)
-    experiment_id = request.query_params.get("experiment_id", None)
-    phase = int(request.query_params.get("phase", "0"))  # Default to phase 0
+    params = request.query_params
+    session_id = params.get("session_id", None)
+    experiment_id = params.get("experiment_id", None)
+    phase = int(params.get("phase", "0"))  # Default to phase 0
 
     if not session_id:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Missing session_id parameter"})
@@ -970,10 +816,7 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
     if not experiment_id:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Missing experiment_id parameter"})
 
-    # Check if we should simulate training
-    simulate_training = os.environ.get("SIMULATE_TRAINING", "true").lower() == "true"
-
-    if simulate_training:
+    if is_simulation_mode(params.get("mode")):
         # Start simulated training
         simulation_key = f"{session_id}_{phase}"
 
@@ -1010,38 +853,97 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
 
     # DynamicRLHF-based training logic
     try:
-        # Check if we have an active RLHF session, if not create one
-        if session_id not in active_rlhf_sessions:
-            print(f"No active session found for {session_id}, initializing new session...")
-            # Auto-initialize session if it doesn't exist
-            try:
-                session_data = await initialize_dynamic_rlhf_session(session_id, experiment_id, 5)
-                active_rlhf_sessions[session_id] = session_data
-                print(f"Auto-initialized DynamicRLHF session: {session_id}")
-            except Exception as init_error:
+        body = await _read_request_body(request)
+        options = parse_live_options(params, body)
+        session = active_rlhf_sessions.get(session_id)
+
+        if session is None:
+            # Re-use a session that already owns this (session-specific) experiment, e.g. one created via
+            # /start_dynamic_rlhf_training, whose phase 0 was triggered with a different session key.
+            for existing in list(active_rlhf_sessions.values()):
+                if str(existing.get("experiment_id")) == str(experiment_id):
+                    session = existing
+                    active_rlhf_sessions[session_id] = existing
+                    print(f"Re-using live session {existing.get('session_id')} for key {session_id}")
+                    break
+
+        if session is not None and session.get("status") in RUNNING_STATES:
+            if session.get("phase") == phase:
+                # Idempotent: the iteration for this phase is already running
                 return JSONResponse(
-                    status_code=404,
-                    content={"status": "error", "message": f"Failed to initialize DynamicRLHF session: {init_error!s}"},
+                    content={
+                        "phaseStatus": "training_started",
+                        "message": "Training iteration already running",
+                        "phaseTrainingStep": session.get("training_step", 0),
+                        "phaseUncertainty": 0.0,
+                        "phaseReward": 0.0,
+                        "session_id": session_id,
+                        "num_feedback": 0,
+                        "simulation": False,
+                    }
                 )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "phaseStatus": "error",
+                    "message": f"Training for phase {session.get('phase')} is still running",
+                    "session_id": session_id,
+                    "simulation": False,
+                },
+            )
+
+        if session is None:
+            # Register a new live session. The heavy initialization happens in the background task.
+            base_exp: Experiment = await db_handler.get_single_entry(database, Experiment, key=experiment_id)
+            live_exp = await ensure_live_experiment(base_exp, session_id)
+            pretrained_policy_path = None
+            if options["init_from_checkpoint"]:
+                pretrained_policy_path = resolve_pretrained_policy(base_exp, params.get("base_checkpoint"))
+                if pretrained_policy_path is None and params.get("base_checkpoint") is not None:
+                    print(
+                        f"Warning: no policy checkpoint found for {base_exp.exp_name} @ {params.get('base_checkpoint')}; "
+                        "the live loop starts from a freshly initialized policy."
+                    )
+            session = {
+                "drlhf": None,
+                "session_id": session_id,
+                "experiment_id": live_exp.id,
+                "experiment_name": live_exp.exp_name,
+                "base_experiment_id": base_exp.id,
+                "env_name": live_exp.env_id,
+                "env_kwargs": (live_exp.environment_config or {}).get("env_kwargs", {}),
+                "algorithm": live_exp.algorithm,
+                "save_path": f"dynamic_rlhf_models/{_sanitize_name(session_id)}",
+                "training_step": 0,
+                "phase": phase,
+                "status": "initializing",
+                "pending_init": {
+                    "experiment_id": live_exp.id,
+                    "env_id": live_exp.env_id,
+                    "env_kwargs": (live_exp.environment_config or {}).get("env_kwargs", {}),
+                    "num_iterations": options["num_iterations"],
+                    "pretrained_policy_path": pretrained_policy_path,
+                    "rl_steps_per_iteration": options["rl_steps_per_iteration"],
+                    "n_trajectories": options["n_trajectories"],
+                    "rl_hyperparams": options["rl_hyperparams"],
+                    "vec_env_type": options["vec_env_type"],
+                },
+            }
+            active_rlhf_sessions[session_id] = session
+            print(f"Registered live learning session {session_id} (experiment {live_exp.exp_name})")
         else:
             print(f"Found existing session for {session_id}")
 
-        # Update phase for existing session
-        active_rlhf_sessions[session_id]["phase"] = phase
-
-        # Get the session and update training step
-        session = active_rlhf_sessions[session_id]
+        session["phase"] = phase
         session["training_step"] = session.get("training_step", 0) + 1
-        session["status"] = "starting"
+        session["status"] = "starting" if session.get("drlhf") is not None else "initializing"
+        session["feedback_session_id"] = params.get("feedback_session_id") or session_id
+        session["options"] = options
+        session.pop("error", None)
+        session.pop("experiment", None)
 
         # Start the background training task
-        background_tasks.add_task(
-            run_training_iteration_background,
-            session_id=session_id,
-            experiment_id=experiment_id,
-            phase=phase,
-            active_rlhf_sessions=active_rlhf_sessions,
-        )
+        background_tasks.add_task(run_training_iteration_background, session_id=session_id, phase=phase)
 
         print(f"Started background training task for session {session_id}, phase {phase}")
 
@@ -1053,14 +955,13 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
                 "phaseUncertainty": 0.0,
                 "phaseReward": 0.0,
                 "session_id": session_id,
+                "experiment_id": session["experiment_id"],
                 "num_feedback": 0,
                 "simulation": False,
             }
         )
 
     except Exception as e:
-        import traceback
-
         error_msg = f"Error starting DynamicRLHF training iteration: {e!s}\n{traceback.format_exc()}"
         print(error_msg)
 
@@ -1077,6 +978,42 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
                 "simulation": False,
             },
         )
+
+
+def _live_progress(session: dict[str, Any]) -> float:
+    status = session.get("status", "idle")
+    progress = PROGRESS_MAPPING.get(status, 0.0)
+    detail = session.get("progress_detail") or {}
+    if status == "training_rl_agent":
+        progress += 0.35 * float(detail.get("rl_progress", 0.0))
+    elif status in {"collecting_trajectories", "collecting_initial_data"}:
+        progress += 0.2 * float(detail.get("collection_progress", 0.0))
+    return min(progress, 1.0)
+
+
+def _live_session_payload(session: dict[str, Any], phase: int) -> dict[str, Any]:
+    """Common status payload for a live session and the requested phase."""
+    status = session.get("status", "idle")
+    if session.get("phase") != phase and status not in RUNNING_STATES:
+        status = "idle"
+    payload = {
+        "status": status,
+        "message": (
+            f"Training failed: {session.get('error', 'Unknown error')}"
+            if status == "error"
+            else STATUS_MESSAGES.get(status, f"DynamicRLHF session {status}")
+        ),
+        "progress": _live_progress(session) if status != "idle" else 0.0,
+        "phase": session.get("phase"),
+        "training_step": session.get("training_step", 0),
+        "timings": session.get("timings", {}),
+        "simulation": False,
+    }
+    if status == "completed":
+        payload["experiment"] = session.get("experiment")
+        payload["checkpoint"] = session.get("last_checkpoint_step")
+        payload["results"] = session.get("results", {})
+    return payload
 
 
 @router.get("/get_training_status", response_model=dict[str, Any])
@@ -1096,135 +1033,43 @@ async def get_training_status(request: Request):
     if session_id is None:
         return JSONResponse(status_code=400, content={"status": "error", "message": "No session id given"})
 
-    # Check if we should simulate training
-    simulate_training = os.environ.get("SIMULATE_TRAINING", "true").lower() == "true"
+    simulation_key = f"{session_id}_{phase}"
+    if simulation_key in simulation_store:
+        sim_data = simulation_store[simulation_key]
+        elapsed_time = time.time() - sim_data["start_time"]
 
-    if simulate_training:
-        simulation_key = f"{session_id}_{phase}"
+        # Calculate progress (complete after 5 seconds)
+        progress = min(elapsed_time / 5.0, 1.0)
+        sim_data["progress"] = progress
+        # Keep the training step constant during the 5-second simulation
 
-        print(f"Retrieve training status for session {session_id}, phase {phase}", simulation_store.keys())
+        if progress >= 1.0:
+            sim_data["status"] = "completed"
 
-        if simulation_key in simulation_store:
-            sim_data = simulation_store[simulation_key]
-            elapsed_time = time.time() - sim_data["start_time"]
-
-            # Calculate progress (complete after 5 seconds)
-            progress = min(elapsed_time / 5.0, 1.0)
-            sim_data["progress"] = progress
-            # Keep the training step constant during the 5-second simulation
-
-            if progress >= 1.0:
-                sim_data["status"] = "completed"
-
-            return JSONResponse(
-                content={
-                    "status": sim_data["status"],
-                    "message": ("Training in progress" if sim_data["status"] == "training" else "Training completed"),
-                    "progress": progress,
-                    "training_step": sim_data["training_step"],
-                    "simulation": True,
-                }
-            )
-        else:
-            return JSONResponse(
-                content={
-                    "status": "idle",
-                    "message": "No training in progress",
-                }
-            )
+        return JSONResponse(
+            content={
+                "status": sim_data["status"],
+                "message": ("Training in progress" if sim_data["status"] == "training" else "Training completed"),
+                "progress": progress,
+                "training_step": sim_data["training_step"],
+                "simulation": True,
+                "simulate_training": True,
+            }
+        )
 
     # DynamicRLHF-based training status
     if session_id not in active_rlhf_sessions:
         return JSONResponse(
             content={
                 "status": "idle",
-                "message": "No DynamicRLHF session active",
+                "message": "No training in progress",
+                "simulate_training": is_simulation_mode(),
             }
         )
 
-    session = active_rlhf_sessions[session_id]
-
-    # Check if we're waiting for human feedback
-    feedback_status_file = Path(f"sessions/{session_id}/feedback_status.json")
-    if feedback_status_file.exists():
-        try:
-            with open(feedback_status_file) as f:
-                feedback_status = json.load(f)
-
-            if feedback_status.get("status") == "candidates_ready":
-                return JSONResponse(
-                    content={
-                        "status": "waiting_for_feedback",
-                        "message": "Waiting for human feedback",
-                        "progress": 0.5,  # 50% complete, waiting for feedback
-                        "training_step": session.get("training_step", 0),
-                        "simulation": False,
-                    }
-                )
-            elif feedback_status.get("status") == "feedback_received":
-                return JSONResponse(
-                    content={
-                        "status": "processing_feedback",
-                        "message": "Processing received feedback",
-                        "progress": 0.8,  # 80% complete, processing feedback
-                        "training_step": session.get("training_step", 0),
-                        "simulation": False,
-                    }
-                )
-        except Exception as e:
-            print(f"Error reading feedback status: {e}")
-
-    # Return detailed training status based on background task progress
-    status = session.get("status", "idle")
-
-    # Define progress mapping for different stages
-    progress_mapping = {
-        "idle": 0.0,
-        "starting": 0.05,
-        "training": 0.1,
-        "collecting_initial_data": 0.2,
-        "loading_feedback": 0.3,
-        "training_reward_models": 0.5,
-        "training_rl_agent": 0.7,
-        "collecting_trajectories": 0.8,
-        "saving_models": 0.85,
-        "saving_checkpoint": 0.9,
-        "processing_trajectories": 0.95,
-        "generating_projections": 0.97,
-        "completed": 1.0,
-        "error": 0.0,
-    }
-
-    # Define human-readable messages for each status
-    status_messages = {
-        "idle": "No training in progress",
-        "starting": "Initializing training iteration...",
-        "training": "Training in progress...",
-        "collecting_initial_data": "Collecting initial trajectories with untrained models...",
-        "loading_feedback": "Loading and processing human feedback...",
-        "training_reward_models": "Training reward models with feedback...",
-        "training_rl_agent": "Training RL agent with updated reward models...",
-        "collecting_trajectories": "Collecting new trajectories with trained agent...",
-        "saving_models": "Saving trained models...",
-        "saving_checkpoint": "Saving training checkpoint...",
-        "processing_trajectories": "Processing trajectories for visualization...",
-        "generating_projections": "Generating projections and uncertainty maps...",
-        "completed": "Training iteration completed successfully",
-        "error": f"Training failed: {session.get('error', 'Unknown error')}",
-    }
-
-    progress = progress_mapping.get(status, 0.0)
-    message = status_messages.get(status, f"DynamicRLHF session {status}")
-
-    return JSONResponse(
-        content={
-            "status": status,
-            "message": message,
-            "progress": progress,
-            "training_step": session.get("training_step", 0),
-            "simulation": False,
-        }
-    )
+    payload = _live_session_payload(active_rlhf_sessions[session_id], phase)
+    payload["simulate_training"] = False
+    return JSONResponse(content=payload)
 
 
 @router.get("/get_training_results", response_model=dict[str, Any])
@@ -1245,67 +1090,50 @@ async def get_training_results(request: Request):
     if session_id is None:
         return JSONResponse(status_code=400, content={"status": "error", "message": "No session id given"})
 
-    # Check if we should simulate training
-    simulate_training = os.environ.get("SIMULATE_TRAINING", "true").lower() == "true"
+    simulation_key = f"{session_id}_{phase}"
+    if simulation_key in simulation_store:
+        sim_data = simulation_store[simulation_key]
+        elapsed_time = time.time() - sim_data["start_time"]
 
-    if simulate_training:
-        simulation_key = f"{session_id}_{phase}"
-        if simulation_key in simulation_store:
-            sim_data = simulation_store[simulation_key]
-            elapsed_time = time.time() - sim_data["start_time"]
+        # Calculate progress (complete after 5 seconds)
+        progress = min(elapsed_time / 5.0, 1.0)
+        training_complete = progress >= 1.0
 
-            # Calculate progress (complete after 5 seconds)
-            progress = min(elapsed_time / 5.0, 1.0)
-            training_complete = progress >= 1.0
+        # Update simulation data
+        sim_data["progress"] = progress
+        # Keep the training step constant during the 5-second simulation
 
-            # Update simulation data
-            sim_data["progress"] = progress
-            # Keep the training step constant during the 5-second simulation
+        if training_complete:
+            sim_data["status"] = "completed"
+            # Store final training step for next phase increment
+            final_step_key = f"{session_id}_final"
+            simulation_store[final_step_key] = {"final_training_step": sim_data["training_step"]}
+            # Clean up simulation data after completion
+            del simulation_store[simulation_key]
 
-            if training_complete:
-                sim_data["status"] = "completed"
-                # Store final training step for next phase increment
-                final_step_key = f"{session_id}_final"
-                simulation_store[final_step_key] = {"final_training_step": sim_data["training_step"]}
-                # Clean up simulation data after completion
-                del simulation_store[simulation_key]
-
-            return JSONResponse(
-                content={
-                    "phaseStatus": "completed" if training_complete else "training",
-                    "message": ("Training completed successfully" if training_complete else "Training in progress"),
-                    "phaseTrainingStep": sim_data["training_step"],
-                    "phaseUncertainty": sim_data["uncertainty"],
-                    "phaseReward": sim_data["avg_reward"],
-                    "trainingComplete": training_complete,
-                    "modelPath": "",
-                    "metrics": {
-                        "training_step": sim_data["training_step"],
-                        "progress": progress,
-                    },
-                    "simulation": True,
-                }
-            )
-        else:
-            return JSONResponse(
-                content={
-                    "phaseStatus": "idle",
-                    "message": "No training data available",
-                    "phaseTrainingStep": 0,
-                    "phaseUncertainty": 0.0,
-                    "phaseReward": 0.0,
-                    "trainingComplete": False,
-                    "modelPath": "",
-                    "metrics": {},
-                }
-            )
+        return JSONResponse(
+            content={
+                "phaseStatus": "completed" if training_complete else "training",
+                "message": ("Training completed successfully" if training_complete else "Training in progress"),
+                "phaseTrainingStep": sim_data["training_step"],
+                "phaseUncertainty": sim_data["uncertainty"],
+                "phaseReward": sim_data["avg_reward"],
+                "trainingComplete": training_complete,
+                "modelPath": "",
+                "metrics": {
+                    "training_step": sim_data["training_step"],
+                    "progress": progress,
+                },
+                "simulation": True,
+            }
+        )
 
     # DynamicRLHF-based training results
     if session_id not in active_rlhf_sessions:
         return JSONResponse(
             content={
                 "phaseStatus": "idle",
-                "message": "No DynamicRLHF session active",
+                "message": "No training data available",
                 "phaseTrainingStep": 0,
                 "phaseUncertainty": 0.0,
                 "phaseReward": 0.0,
@@ -1317,31 +1145,10 @@ async def get_training_results(request: Request):
         )
 
     session = active_rlhf_sessions[session_id]
-    drlhf = session["drlhf"]
-
-    # Check if we have completed feedback collection and training for this phase
-    feedback_status_file = Path(f"sessions/{session_id}/feedback_status.json")
-    training_complete = False
-    uncertainty = 0.0
-    avg_reward = 0.0
-
-    if feedback_status_file.exists():
-        try:
-            with open(feedback_status_file) as f:
-                feedback_status = json.load(f)
-
-            # Extract actual predicted rewards and uncertainties from the feedback status
-            uncertainty = feedback_status.get("avg_uncertainty", 0.0)
-            avg_reward = feedback_status.get("avg_predicted_reward", 0.0)
-
-            # If we have processed feedback, consider training complete for this phase
-            if feedback_status.get("status") == "feedback_received":
-                training_complete = True
-            elif feedback_status.get("status") == "candidates_ready":
-                # Training iteration has been completed, candidates are ready for feedback
-                training_complete = True
-        except Exception as e:
-            print(f"Error reading feedback status: {e}")
+    status_payload = _live_session_payload(session, phase)
+    status = status_payload["status"]
+    training_complete = status == "completed"
+    results = session.get("results", {}) if training_complete else {}
 
     # Get basic metrics from the session
     metrics = {
@@ -1349,18 +1156,21 @@ async def get_training_results(request: Request):
         "feedback_types": session.get("feedback_types", []),
         "env_name": session.get("env_name", ""),
         "algorithm": session.get("algorithm", ""),
+        "timings": session.get("timings", {}),
         "dynamic_rlhf": True,
     }
 
     return JSONResponse(
         content={
-            "phaseStatus": "completed" if training_complete else "training",
-            "message": ("DynamicRLHF training completed" if training_complete else "DynamicRLHF training in progress"),
+            "phaseStatus": "completed" if training_complete else ("error" if status == "error" else "training"),
+            "message": status_payload["message"],
             "phaseTrainingStep": session.get("training_step", 0),
-            "phaseUncertainty": uncertainty,
-            "phaseReward": avg_reward,
+            "phaseUncertainty": results.get("avg_uncertainty", 0.0),
+            "phaseReward": results.get("avg_reward", 0.0),
             "trainingComplete": training_complete,
-            "modelPath": "",  # Would be populated with actual model path
+            "modelPath": session.get("last_saved_agent", ""),
+            "experiment": status_payload.get("experiment"),
+            "checkpoint": status_payload.get("checkpoint"),
             "metrics": metrics,
             "simulation": False,
         }

@@ -7,6 +7,26 @@ from torch.utils.data import DataLoader, Dataset
 from multi_type_feedback.feedback_dataset import BufferDataset
 
 
+def _cast_float64_to_float32(obj):
+    """Recursively convert any float64 tensors in a collated batch to float32 (required for MPS)."""
+    if isinstance(obj, torch.Tensor):
+        return obj.float() if obj.dtype == torch.float64 else obj
+    if isinstance(obj, tuple):
+        return tuple(_cast_float64_to_float32(x) for x in obj)
+    if isinstance(obj, list):
+        return [_cast_float64_to_float32(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _cast_float64_to_float32(v) for k, v in obj.items()}
+    return obj
+
+
+def _strip_to_pair(feedback_item):
+    """Ensure feedback items are 2-tuples (targets, preds) even if loaded from legacy 4-tuple buffers."""
+    if isinstance(feedback_item, (tuple, list)) and len(feedback_item) > 2:
+        return (feedback_item[0], feedback_item[1])
+    return feedback_item
+
+
 class UnifiedBufferDataset(Dataset):
     """
     Dataset that includes feedback type with the data.
@@ -24,7 +44,7 @@ class UnifiedBufferDataset(Dataset):
         # Flatten all feedbacks, but keep track of their type
         for feedback_type, feedbacks in feedbacks_by_type.items():
             for feedback in feedbacks:
-                self.data.append((feedback_type, feedback))
+                self.data.append((feedback_type, _strip_to_pair(feedback)))
 
     def __len__(self):
         return len(self.data)
@@ -52,8 +72,9 @@ def create_dataloaders_by_type(
     def create_collate_fn(feedback_type_str):
         """Create a collate function that includes feedback type"""
         def collate_fn(batch):
+            batch = [_strip_to_pair(item) for item in batch]
             # Default collate the batch data
-            batch_data = torch.utils.data.dataloader.default_collate(batch)
+            batch_data = _cast_float64_to_float32(torch.utils.data.dataloader.default_collate(batch))
             # Add feedback type as the first element
             return (feedback_type_str, batch_data)
         return collate_fn
@@ -121,19 +142,24 @@ def create_unified_dataloaders(
         
         for feedback_type, data in batch:
             feedback_types.append(feedback_type)
-            data_batch.append(data)
+            data_batch.append(_strip_to_pair(data))
         
-        # Collate the data normally
-        collated_data = torch.utils.data.dataloader.default_collate(data_batch)
+        # Collate the data normally and ensure float32 for MPS compatibility
+        collated_data = _cast_float64_to_float32(torch.utils.data.dataloader.default_collate(data_batch))
         
         # Return feedback types (as strings) and collated data
         return feedback_types, collated_data
     
     # Create unified dataset
     dataset = UnifiedBufferDataset(feedback_buffers)
+    if len(dataset) == 0:
+        raise ValueError("Insufficient data (0 samples)")
+    if len(dataset) == 1:
+        # Duplicate single sample so both train and val splits have at least 1 item
+        dataset.data = dataset.data * 2
 
     # Split into train and validation
-    val_size = int(len(dataset) * val_split)
+    val_size = max(1, int(len(dataset) * val_split))
     train_size = len(dataset) - val_size
 
     if train_size <= 0 or val_size <= 0:

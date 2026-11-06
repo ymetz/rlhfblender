@@ -735,6 +735,7 @@ class ExperimentManager:
                 vec_env_kwargs=self.vec_env_kwargs,
                 monitor_kwargs=self.monitor_kwargs,
                 seed=self.seed,
+                fast_rlhf=(self.reward_function is not None and not eval_env),
             )
         else:
             env = make_vec_env(

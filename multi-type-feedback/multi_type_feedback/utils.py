@@ -64,11 +64,12 @@ class TrainingUtils:
             environment = FlatObsWrapper(gym.make(env_name, **(env_kwargs or {})))
         elif "metaworld" in env_name:
             environment_name = env_name.replace("metaworld-", "")
+            mw_kwargs = {"disable_env_checker": True, **(env_kwargs or {})}
             environment = gym.make(
                 "Meta-World/MT1",
                 env_name=environment_name,
                 seed=seed if seed is not None else random.randint(0, 10000),
-                **(env_kwargs or {}),
+                **mw_kwargs,
             )
         else:
             environment = gym.make(env_name, **(env_kwargs or {}))
@@ -292,7 +293,7 @@ class L2RegulationCallback(pytorch_lightning.Callback):
 
     def on_validation_epoch_end(self, trainer, pl_module):
         # Skip adjustment if missing losses
-        if self.train_loss is None or "val_loss" not in trainer.callback_metrics:
+        if not self.train_loss or self.train_loss <= 0 or "val_loss" not in trainer.callback_metrics:
             return
 
         val_loss = float(trainer.callback_metrics["val_loss"])
@@ -307,7 +308,8 @@ class L2RegulationCallback(pytorch_lightning.Callback):
             self.current_l2 = max(1e-6, self.current_l2 * 0.8)
 
         # Log current L2 value
-        trainer.logger.log_metrics({"l2_regularization": self.current_l2})
+        if trainer.logger is not None:
+            trainer.logger.log_metrics({"l2_regularization": self.current_l2})
 
 
 class RewardFn(Protocol):
