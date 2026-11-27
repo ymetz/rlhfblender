@@ -1,19 +1,19 @@
-ARG PARENT_IMAGE
+ARG PARENT_IMAGE=mambaorg/micromamba:1.5-jammy
 FROM $PARENT_IMAGE
 ARG PYTORCH_DEPS=cpuonly
-ARG PYTHON_VERSION=3.10
+ARG PYTHON_VERSION=3.12
 ARG MAMBA_DOCKERFILE_ACTIVATE=1  # (otherwise python will not be found)
 
-# Install micromamba env and dependencies
-RUN micromamba install -n base -y python=$PYTHON_VERSION \
-    pytorch $PYTORCH_DEPS opencv -c conda-forge -c pytorch -c nvidia && \
-    micromamba install -c conda-forge ffmpeg glew mesalib glfw && \
+# Install Python 3.12 only via micromamba; install torch (CPU wheel) and opencv once via pip
+# instead of downloading Conda's 4GB pytorch/nvidia/opencv stack and then overwriting it with pip.
+RUN micromamba install -n base -y python=$PYTHON_VERSION pip -c conda-forge && \
     micromamba clean --all --yes
 
-# MuJoCo's OSMesa backend needs libosmesa6; Playwright's bundled node driver requires libatomic1.
+# System libraries for MuJoCo OSMesa rendering, ffmpeg video encoding, and Playwright's node driver.
 USER root
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libosmesa6 libatomic1 && \
+    apt-get install -y --no-install-recommends \
+        ffmpeg libosmesa6 libgl1 libglib2.0-0 libglfw3 libglew2.2 libatomic1 && \
     rm -rf /var/lib/apt/lists/*
 USER $MAMBA_USER
 
@@ -24,29 +24,35 @@ ENV PYOPENGL_PLATFORM=osmesa
 # Disable numba JIT compilation as it causes problems in the docker container
 ENV NUMBA_DISABLE_JIT=1
 ENV PYTHONPATH=${CODE_DIR}/rlhfblender:${CODE_DIR}/rlhfblender/multi-type-feedback:${CODE_DIR}/rlhfblender/multi-type-feedback/train_baselines
+ENV PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
 
-# Copy setup file only to install dependencies
+# 1. Install Playwright and its Chromium browser/deps FIRST so code edits never re-download Chromium
+RUN pip install --no-cache-dir playwright
+USER root
+RUN python -m playwright install-deps chromium && \
+    rm -rf /var/lib/apt/lists/*
+USER $MAMBA_USER
+RUN python -m playwright install --only-shell chromium
+
+# 2. Copy only package metadata + bundled local dependencies to cache all third-party pip packages
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./setup.py ${CODE_DIR}/rlhfblender/setup.py
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./rlhfblender/version.txt ${CODE_DIR}/rlhfblender/rlhfblender/version.txt
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./rlhfblender/__init__.py ${CODE_DIR}/rlhfblender/rlhfblender/__init__.py
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./multi-type-feedback/setup.py ${CODE_DIR}/rlhfblender/multi-type-feedback/setup.py
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./multi-type-feedback/dependencies/ ${CODE_DIR}/rlhfblender/multi-type-feedback/dependencies/
+COPY --chown=$MAMBA_USER:$MAMBA_USER ./multi-type-feedback/train_baselines/ ${CODE_DIR}/rlhfblender/multi-type-feedback/train_baselines/
+
+RUN cd ${CODE_DIR}/rlhfblender && \
+    pip install --no-cache-dir --only-binary=av -e . && \
+    pip install --no-cache-dir opencv-python-headless google-auth-oauthlib
+
+# 3. Copy rapidly changing application code & configs LAST (rebuilds in ~10s when cached)
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./rlhfblender/ ${CODE_DIR}/rlhfblender/rlhfblender/
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./multi-type-feedback/ ${CODE_DIR}/rlhfblender/multi-type-feedback/
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./configs/ ${CODE_DIR}/rlhfblender/configs/
-# Runtime datasets, databases and models are supplied through bind mounts.
 
-# Python package already comes through setup.py
 RUN cd ${CODE_DIR}/rlhfblender && \
-    pip install --only-binary=av -e . && \
-    pip install --no-deps -e ./multi-type-feedback && \
-    pip install opencv-python-headless google-auth-oauthlib && \
-    pip cache purge
-
-# Playwright's apt/system dependencies require root
-USER root
-RUN python -m playwright install-deps chromium
-
-# Browser itself should belong to the runtime user
-USER $MAMBA_USER
-RUN python -m playwright install --only-shell chromium
+    pip install --no-cache-dir --no-deps -e . -e ./multi-type-feedback
 
 WORKDIR ${CODE_DIR}/rlhfblender
 
