@@ -17,7 +17,7 @@ setup(
     author="YANNICK Metz, Andras Geiszl",
     author_email="yannick.metz@uni-konstanz.de",
     license="MIT",
-    packages=find_packages(),
+    packages=find_packages(include=["multi_type_feedback", "multi_type_feedback.*"]),
     install_requires=[
         "torch",
         "lightning",

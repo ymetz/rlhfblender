@@ -23,7 +23,7 @@ ENV MUJOCO_GL=osmesa
 ENV PYOPENGL_PLATFORM=osmesa
 # Disable numba JIT compilation as it causes problems in the docker container
 ENV NUMBA_DISABLE_JIT=1
-ENV PYTHONPATH=${CODE_DIR}/rlhfblender:${CODE_DIR}/rlhfblender/multi-type-feedback:${CODE_DIR}/rlhfblender/multi-type-feedback/train_baselines
+ENV PYTHONPATH=${CODE_DIR}/rlhfblender
 ENV PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
 
 # 1. Install Playwright and its Chromium browser/deps FIRST so code edits never re-download Chromium
@@ -52,7 +52,13 @@ COPY --chown=$MAMBA_USER:$MAMBA_USER ./multi-type-feedback/ ${CODE_DIR}/rlhfblen
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./configs/ ${CODE_DIR}/rlhfblender/configs/
 
 RUN cd ${CODE_DIR}/rlhfblender && \
-    pip install --no-cache-dir --no-deps -e . -e ./multi-type-feedback
+    rm -rf ./multi-type-feedback/imitation && \
+    pip install --no-cache-dir --no-deps \
+        -e ./multi-type-feedback/dependencies/imitation \
+        -e ./multi-type-feedback/dependencies/masksembles \
+        -e ./multi-type-feedback/train_baselines \
+        -e ./multi-type-feedback \
+        -e .
 
 WORKDIR ${CODE_DIR}/rlhfblender
 
