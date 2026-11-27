@@ -146,9 +146,9 @@ def process_env_name(env_name: str) -> str:
     return _process_env_name(env_name)
 
 
-def output_name_for(env_name: str, exp_id: int | str, checkpoint_step: int) -> str:
+def output_name_for(env_name: str, exp_id: int | str, checkpoint_step: int, start_id: int = 0) -> str:
     env_processed = process_env_name(env_name)
-    return os.path.join(env_processed, f"{env_processed}_{exp_id}_{checkpoint_step}")
+    return os.path.join(env_processed, f"{env_processed}_{exp_id}_{checkpoint_step}", f"start_{int(start_id)}")
 
 
 def clear_output_dirs(output_name: str, data_root: str = "data") -> None:
@@ -255,6 +255,37 @@ def train_rl_agent(drlhf, total_steps: int, progress: dict[str, Any] | None = No
         torch.distributions.Distribution.set_default_validate_args(False)
     except (ValueError, ImportError):
         pass
+
+    # On the first RLHF phase after loading a ground-truth pretrained checkpoint, reset VecNormalize's
+    # return running variance (which otherwise carries the ground-truth reward scale, e.g. std ~32.3)
+    # and run a brief critic-only warmup so the value network adapts to the learned reward scale before
+    # actor policy gradients are applied.
+    if not getattr(drlhf, "_live_critic_warmed_up", False):
+        drlhf._live_critic_warmed_up = True
+        try:
+            from stable_baselines3.common.running_mean_std import RunningMeanStd
+
+            vn = drlhf.rl_agent.get_vec_normalize_env()
+            if vn is not None and hasattr(vn, "ret_rms"):
+                vn.ret_rms = RunningMeanStd(shape=())
+        except Exception:
+            pass
+        try:
+            actor_params = []
+            for name, param in drlhf.rl_agent.policy.named_parameters():
+                if "value" not in name and "vf" not in name:
+                    actor_params.append((param, param.requires_grad))
+                    param.requires_grad = False
+            try:
+                warmup_steps = min(int(total_steps), 2 * int(drlhf.rl_agent.n_steps) * int(drlhf.rl_agent.n_envs))
+                if warmup_steps > 0:
+                    drlhf.rl_agent.learn(total_timesteps=warmup_steps, reset_num_timesteps=False)
+            finally:
+                for param, req in actor_params:
+                    param.requires_grad = req
+        except Exception:
+            pass
+
     callback = _ProgressCallback.create(progress, total_steps) if progress is not None else None
     drlhf.rl_agent.learn(total_timesteps=int(total_steps), reset_num_timesteps=False, callback=callback)
     if progress is not None:

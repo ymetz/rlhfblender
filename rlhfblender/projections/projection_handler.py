@@ -75,6 +75,11 @@ class ProjectionHandler:
         # Set default n_components if not specified and it's a valid parameter
         if "n_components" in valid_params and "n_components" not in filtered_props:
             filtered_props["n_components"] = 2
+        if embedding_method == "UMAP":
+            if "random_state" in valid_params and "random_state" not in filtered_props:
+                filtered_props["random_state"] = 42
+            if "transform_seed" in valid_params and "transform_seed" not in filtered_props:
+                filtered_props["transform_seed"] = 42
 
         # Initialize the embedding method with the filtered properties
         self.embedding_method = embedding_class(**filtered_props)
@@ -183,25 +188,19 @@ class ProjectionHandler:
         # Check if we're using a pre-fitted joint projection
         if self.is_fitted:
             print("Using pre-fitted joint projection for transformation...")
-
-            # For pre-fitted models, use transform instead of fit_transform
-            if hasattr(self.embedding_method, "transform"):
-                projected_data = self.embedding_method.transform(data)
+            if hasattr(self.embedding_method, "transform") or getattr(self, "_fitted_row_lookup", None):
+                projected_data = self._transform_deduplicated(data)
             else:
-                # Some methods don't have transform, need to use a different approach
                 print("Warning: Pre-fitted model doesn't support transform. Results may be inconsistent.")
                 projected_data = self.embedding_method.fit_transform(data)
 
-            # Store the projection result consistently
             self.projection_results = projected_data
 
         else:
             # Normal fitting process
             if self.save_embedding_path != "" and (self.embedding_method.__class__.__name__ == "ParametricUMAP"):
-                # If a pre-trained model exists, use transform instead of fit
-                projected_data = self.embedding_method.transform(data)
+                projected_data = self._transform_deduplicated(data)
             else:
-                # Fit the embedding method to the data
                 if isinstance(self.embedding_method, PCA):
                     dimensions = self.embedding_method.n_components
                     self.embedding_method.n_components = min(dimensions, *data.shape)
@@ -211,10 +210,12 @@ class ProjectionHandler:
                 else:
                     projected_data = self.embedding_method.fit_transform(data)
 
-            # Store results consistently across all methods
+            # Snap identical input observations (e.g., shared starting states across rollouts/checkpoints)
+            # to bit-identical 2D coordinates and cache fitted lookup for exact cross-checkpoint reuse.
+            projected_data = self._canonicalize_and_cache_fitted_rows(data, projected_data)
+
             self.projection_results = projected_data
 
-            # Also store in embedding_ if the method supports it (for backwards compatibility)
             if hasattr(self.embedding_method, "embedding_"):
                 self.embedding_method.embedding_ = projected_data
 
@@ -231,20 +232,82 @@ class ProjectionHandler:
         self.in_fitting = False
         return self.projection_results
 
+    @staticmethod
+    def _deduplicate_rows(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        rounded = np.round(np.asarray(data, dtype=np.float64), 6)
+        unique_rows, inverse_idx = np.unique(rounded, axis=0, return_inverse=True)
+        unique_first_idx = np.zeros(len(unique_rows), dtype=int)
+        seen: set[int] = set()
+        for row_i, u_i in enumerate(inverse_idx):
+            u_int = int(u_i)
+            if u_int not in seen:
+                seen.add(u_int)
+                unique_first_idx[u_int] = row_i
+        return unique_first_idx, inverse_idx
+
+    def _canonicalize_and_cache_fitted_rows(self, data: np.ndarray, projected_data: np.ndarray) -> np.ndarray:
+        arr = np.asarray(data, dtype=np.float64)
+        proj = np.asarray(projected_data)
+        if arr.ndim != 2 or len(arr) == 0 or len(proj) != len(arr):
+            return projected_data
+        unique_first_idx, inverse_idx = self._deduplicate_rows(arr)
+        canonical_unique = proj[unique_first_idx]
+        canonical_proj = canonical_unique[inverse_idx]
+        rounded_unique = np.round(arr[unique_first_idx], 6)
+        lookup: dict[bytes, np.ndarray] = {}
+        for r_row, p_row in zip(rounded_unique, canonical_unique, strict=False):
+            lookup[np.ascontiguousarray(r_row, dtype=np.float64).tobytes()] = p_row.copy()
+        self._fitted_row_lookup = lookup
+        return canonical_proj
+
+    def _transform_deduplicated(self, data: np.ndarray) -> np.ndarray:
+        arr = np.asarray(data, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        elif arr.ndim > 2:
+            arr = arr.reshape(len(arr), -1)
+        unique_first_idx, inverse_idx = self._deduplicate_rows(arr)
+        unique_inputs = arr[unique_first_idx]
+        rounded_unique = np.round(unique_inputs, 6)
+        lookup: dict[bytes, np.ndarray] = getattr(self, "_fitted_row_lookup", None) or {}
+
+        out_unique: list[np.ndarray | None] = [None] * len(unique_inputs)
+        missing_positions: list[int] = []
+        for idx, r_row in enumerate(rounded_unique):
+            key = np.ascontiguousarray(r_row, dtype=np.float64).tobytes()
+            cached = lookup.get(key)
+            if cached is not None:
+                out_unique[idx] = cached
+            else:
+                missing_positions.append(idx)
+
+        if missing_positions:
+            if not hasattr(self.embedding_method, "transform"):
+                raise ValueError(f"Transform not supported for {self.embedding_method.__class__.__name__}")
+            missing_inputs = unique_inputs[missing_positions]
+            transformed_missing = np.asarray(self.embedding_method.transform(missing_inputs))
+            if isinstance(self.embedding_method, PCA):
+                target_dim = getattr(self.embedding_method, "n_components", transformed_missing.shape[1])
+                if transformed_missing.shape[1] < target_dim:
+                    transformed_missing = np.pad(
+                        transformed_missing,
+                        ((0, 0), (0, target_dim - transformed_missing.shape[1])),
+                    )
+            for pos, proj_row in zip(missing_positions, transformed_missing, strict=False):
+                out_unique[pos] = proj_row
+
+        stacked_unique = np.stack([row for row in out_unique if row is not None], axis=0)
+        return stacked_unique[inverse_idx]
+
     def transform(self, data: np.array):
         """
-        Transform new data using the fitted embedding method.
-
-        This is useful when you have a fitted joint projection and want to project
-        new data into the same space.
+        Transform new data using the fitted embedding method, preserving exact 2D coordinates
+        for identical input observations (e.g., shared starting states).
         """
-        if not self.is_fitted and not hasattr(self.embedding_method, "transform"):
+        if not self.is_fitted and not hasattr(self.embedding_method, "transform") and not getattr(self, "_fitted_row_lookup", None):
             raise ValueError("Embedding method is not fitted or doesn't support transformation")
 
-        if hasattr(self.embedding_method, "transform"):
-            return self.embedding_method.transform(data)
-        else:
-            raise ValueError(f"Transform not supported for {self.embedding_method.__class__.__name__}")
+        return self._transform_deduplicated(data)
 
     def get_state(self):
         """

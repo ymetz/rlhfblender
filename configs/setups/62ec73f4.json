@@ -1,0 +1,128 @@
+{
+    "id": "62ec73f4",
+    "project": {
+        "id": 1,
+        "project_name": "RLHF-Blender",
+        "created_timestamp": 1755553799,
+        "project_path": "",
+        "project_description": "",
+        "project_tags": [],
+        "project_environments": [
+            "metaworld-sweep-into-v3",
+            "dash-driving-v0"
+        ],
+        "project_datasets": [],
+        "project_experiments": [
+            "Metaworld-With-States",
+            "User-Study-Experiment",
+            "Comparative_User_Study",
+            "Comparative_User_Study_PPO",
+            "Comparative_User_Study_SAC",
+            "Comparative_User_Study_PPO_2"
+        ],
+        "wandb_entity": ""
+    },
+    "experiment": {
+        "id": 112,
+        "exp_name": "Comparative_User_Study_PPO_2",
+        "created_timestamp": -1,
+        "run_timestamp": -1,
+        "last_modified": -1,
+        "pid": -1,
+        "status": [],
+        "env_id": "metaworld-sweep-into-v3",
+        "environment_config": {
+            "env_kwargs": {
+                "camera_name": "corner"
+            }
+        },
+        "demo_gen_environment_config": {},
+        "framework": "StableBaselines3",
+        "path": "multi-type-feedback/train_baselines/gt_agents/ppo/metaworld-sweep-into-v3_3",
+        "algorithm": "ppo",
+        "hyperparams": {},
+        "num_timesteps": -1,
+        "checkpoint_frequency": -1,
+        "checkpoint_list": [
+            "100000",
+            "200000",
+            "300000",
+            "400000"
+        ],
+        "episodes_per_eval": -1,
+        "parallel_envs": -1,
+        "observation_space_info": "",
+        "action_space_info": "",
+        "exp_tags": [],
+        "exp_comment": "",
+        "wandb_tracking": false,
+        "device": "auto",
+        "trained_agent_path": "",
+        "seed": 0
+    },
+    "checkpoint": 100000,
+    "ui_config": {
+        "id": "8db3c247",
+        "name": "Cluster-Rating",
+        "description": "",
+        "uiComponents": {
+            "progressBar": true,
+            "interactiveEpisodeSelect": false,
+            "episodePreview": false,
+            "episodeItem": true,
+            "episodeItemVideo": true,
+            "horizontalRanking": true,
+            "bestOfK": true,
+            "showProposedFeedback": false,
+            "uncertaintyLine": false,
+            "actionLabels": false
+        },
+        "feedbackComponents": {
+            "rating": false,
+            "ranking": false,
+            "comparison": false,
+            "demonstration": false,
+            "correction": false,
+            "clusterRating": true,
+            "featureSelection": false,
+            "text": false
+        },
+        "max_ranking_elements": 1,
+        "customInput": "",
+        "created_at": "2026-03-18 14:41:46"
+    },
+    "backend_config": {
+        "id": "e0f9dfb4",
+        "name": "Alternating",
+        "description": "An alternating experiment setup",
+        "samplingStrategy": "sequential",
+        "loggerMode": "local",
+        "selectedUiConfigs": [
+            {
+                "id": "8db3c247",
+                "name": "Cluster-Rating"
+            },
+            {
+                "id": "2d410252",
+                "name": "Corrective"
+            },
+            {
+                "id": "ce4fd67b",
+                "name": "Demonstrative"
+            },
+            {
+                "id": "19302d54",
+                "name": "Comparative"
+            },
+            {
+                "id": "590e07bb",
+                "name": "Evaluative"
+            }
+        ],
+        "uiConfigMode": "alternating",
+        "feedbackModelTrainingEnabled": false,
+        "feeedbackModelType": "",
+        "feedbackModelConfig": {},
+        "created_at": "2025-01-13 14:06:31"
+    }
+}

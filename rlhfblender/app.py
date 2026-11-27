@@ -26,6 +26,7 @@ from rlhfblender.data_models.global_models import (
     TrackingItem,
 )
 from rlhfblender.logger import CSVLogger, GoogleSheetsLogger, JSONLogger, SQLLogger
+from rlhfblender.logger.google_sheets_logger import resolve_google_credentials_file
 from rlhfblender.routes import data, demo_generation, dynamic_rlhf, projection
 
 # from fastapi_sessions.backends.implementations import InMemoryBackend
@@ -67,38 +68,44 @@ async def startup():
     await db_handler.create_table_from_model(database, Dataset)
     await db_handler.create_table_from_model(database, TrackingItem)
 
-    # initialize logger
-    logger_type = os.environ.get("RLHFBLENDER_LOGGER_TYPE", "csv").strip().lower()
-    if logger_type == "sql":
-        app.state.logger = SQLLogger(None, None, os.path.join("logs"))
-    elif logger_type == "json":
-        app.state.logger = JSONLogger(None, None, os.path.join("logs"))
-    elif logger_type == "csv":
-        app.state.logger = CSVLogger(None, None, os.path.join("logs"))
-    elif logger_type in {"google", "google_sheets", "gsheets"}:
-        credentials_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "google-service-account.json")
-        if os.path.isfile(credentials_file):
-            print("Using Google Sheets logger.")
-            app.state.logger = GoogleSheetsLogger(None, None, os.path.join("logs"), credentials_file)
-        else:
-            print(
-                "[WARN] RLHFBLENDER_LOGGER_TYPE requests Google Sheets logger but credentials file "
-                f"'{credentials_file}' is missing. Falling back to CSV logger."
-            )
-            app.state.logger = CSVLogger(None, None, os.path.join("logs"))
-    else:
-        # Auto mode for backwards compatibility: prefer Google Sheets when credentials are present.
-        credentials_file = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "google-service-account.json")
-        if os.path.isfile(credentials_file):
-            print("Using Google Sheets logger.")
-            app.state.logger = GoogleSheetsLogger(None, None, os.path.join("logs"), credentials_file)
-        else:
-            print("[INFO] You can provide a Google service account file to use Google Sheets logger. Defaulting to CSV.")
-            app.state.logger = CSVLogger(None, None, os.path.join("logs"))
+    # Factory that creates a fresh Logger instance per participant session
+    logger_type = os.environ.get("RLHFBLENDER_LOGGER_TYPE", "auto").strip().lower()
+    google_creds = resolve_google_credentials_file()
 
-    # add sampler and feedback model to app state
+    def create_session_logger(exp=None, env=None):
+        if logger_type == "sql":
+            return SQLLogger(exp, env, os.path.join("logs"))
+        if logger_type == "json":
+            return JSONLogger(exp, env, os.path.join("logs"))
+        if logger_type == "csv":
+            return CSVLogger(exp, env, os.path.join("logs"))
+        if logger_type in {"google", "google_sheets", "gsheets"}:
+            if google_creds:
+                return GoogleSheetsLogger(exp, env, os.path.join("logs"), google_creds)
+            print(
+                "[WARN] RLHFBLENDER_LOGGER_TYPE requests Google Sheets logger but no Google credentials file "
+                "was found. Falling back to CSV logger."
+            )
+            return CSVLogger(exp, env, os.path.join("logs"))
+        # Auto mode: prefer Google Sheets when a credentials file (e.g. google-ouath-client.json) is present
+        if google_creds:
+            return GoogleSheetsLogger(exp, env, os.path.join("logs"), google_creds)
+        return CSVLogger(exp, env, os.path.join("logs"))
+
+    if google_creds and logger_type not in {"sql", "json", "csv"}:
+        print(f"Using Google Sheets logger with credentials file '{google_creds}'.")
+    else:
+        print(f"[INFO] Using '{logger_type if logger_type != 'auto' else 'csv'}' logger.")
+
+    app.state.create_logger = create_session_logger
+    app.state.logger = create_session_logger(None, None)
+
+    # Default fallback sampler/translator + session-isolated stores for concurrent participants
     app.state.sampler = Sampler(None, None, os.path.join("data", "renders"), logger=app.state.logger)
     app.state.feedback_translator = FeedbackTranslator(None, None, logger=app.state.logger)
+    app.state.session_samplers = {}
+    app.state.session_translators = {}
+    app.state.session_loggers = {}
 
     # Run the startup script as a separate process
     # startup_script_path = os.path.join("rlhfblender", "startup_script.py")

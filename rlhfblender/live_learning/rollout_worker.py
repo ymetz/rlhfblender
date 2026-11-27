@@ -87,11 +87,13 @@ def warmup(env_name: str, env_kwargs: dict | None, seed: int | None, render: boo
     return time.time() - start
 
 
-def _encode_video(renders: np.ndarray, path: str, fps: int = 24) -> None:
+def _encode_video(renders: np.ndarray, path: str, fps: int | None = None) -> None:
     import cv2
 
     if renders is None or len(renders) == 0:
         return
+    if fps is None:
+        fps = 1 if len(renders) <= 10 else (8 if len(renders) <= 45 else 24)
     height, width = renders.shape[1], renders.shape[2]
     out = cv2.VideoWriter(f"{path}.mp4", cv2.VideoWriter_fourcc(*"avc1"), fps, (width, height))
     if not out.isOpened():
@@ -134,7 +136,14 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
 
     env_name: str = task["env_name"]
     env_kwargs: dict = task.get("env_kwargs") or {}
-    render: bool = task.get("render", True)
+    from rlhfblender.data_collection.llm_text_trajectory_env import (
+        build_text_trajectory_payload,
+        is_text_environment_id,
+        save_text_trajectory_json,
+    )
+
+    is_text_env = is_text_environment_id(env_name)
+    render: bool = bool(task.get("render", True)) and not is_text_env
     segment_length: int = int(task.get("segment_length", 200))
     output_name: str = task["output_name"]
     data_root: str = task.get("data_root", "data")
@@ -155,9 +164,14 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
     is_discrete = isinstance(env.action_space, gym.spaces.Discrete)
     one_hot_dim = env.action_space.n if is_discrete else None
 
+    dir_names = ["episodes", "rewards", "env_states"]
+    if is_text_env:
+        dir_names.append("text_trajectories")
+    else:
+        dir_names.extend(["renders", "thumbnails"])
     dirs = {
         name: os.path.join(data_root, name, output_name)
-        for name in ("episodes", "rewards", "env_states", "renders", "thumbnails")
+        for name in dir_names
     }
     for directory in dirs.values():
         os.makedirs(directory, exist_ok=True)
@@ -248,7 +262,22 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
         env_states[:] = state_list
         np.save(os.path.join(dirs["env_states"], f"env_states_{episode_idx}.npy"), env_states, allow_pickle=True)
 
-        if render:
+        if is_text_env:
+            payload = build_text_trajectory_payload(
+                env_name=env_name,
+                episode_num=int(episode_idx),
+                env_states=state_list,
+                actions=act_arr,
+                rewards=rew_arr,
+                infos=infos,
+                trajectory_bank_path=env_kwargs.get("trajectory_bank_path"),
+            )
+            if payload is not None:
+                save_text_trajectory_json(
+                    payload,
+                    os.path.join(dirs["text_trajectories"], f"episode_{episode_idx}.json"),
+                )
+        elif render:
             renders = np.asarray(render_list)
             _encode_video(renders, os.path.join(dirs["renders"], str(episode_idx)))
             _write_thumbnail(renders, os.path.join(dirs["thumbnails"], f"{episode_idx}.jpg"))

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from matplotlib.colors import Normalize
+from matplotlib.colors import LinearSegmentedColormap, Normalize
 from scipy.interpolate import Rbf, griddata
 from scipy.ndimage import gaussian_filter
 from torch.utils.data import DataLoader, TensorDataset
@@ -154,8 +154,9 @@ class InverseProjectionHandler:
 
         # drop_last=True prevents BatchNorm1d from receiving a single-sample batch
         # (which would raise "Expected more than 1 value per channel when training").
-        train_loader = DataLoader(train_dataset, batch_size=self.batch_size, shuffle=True, drop_last=True)
-        val_loader = DataLoader(val_dataset, batch_size=self.batch_size, shuffle=False, drop_last=False)
+        effective_batch_size = max(2, min(self.batch_size, train_size))
+        train_loader = DataLoader(train_dataset, batch_size=effective_batch_size, shuffle=True, drop_last=True)
+        val_loader = DataLoader(val_dataset, batch_size=max(1, min(effective_batch_size, max(1, val_size))), shuffle=False, drop_last=False)
 
         if len(train_loader) == 0:
             raise ValueError(
@@ -503,20 +504,22 @@ class InverseProjectionHandler:
         yi = np.linspace(y_min - y_buffer, y_max + y_buffer, resolution)
         xi_grid, yi_grid = np.meshgrid(xi, yi)
 
-        # Perform the interpolation
+        # Perform the interpolation (fill NaNs outside the convex hull BEFORE smoothing)
         if method == "rbf":
             rbf = Rbf(points[:, 0], points[:, 1], values, function="multiquadric")
             zi_grid = rbf(xi_grid, yi_grid)
         else:
-            zi_grid = griddata(points, values, (xi_grid, yi_grid), method=method)
+            try:
+                zi_grid = griddata(points, values, (xi_grid, yi_grid), method=method)
+            except Exception:
+                zi_grid = griddata(points, values, (xi_grid, yi_grid), method="nearest")
 
-            # Fill NaN values that might occur at the edges
             if np.any(np.isnan(zi_grid)):
                 zi_grid_nearest = griddata(points, values, (xi_grid, yi_grid), method="nearest")
                 zi_grid = np.where(np.isnan(zi_grid), zi_grid_nearest, zi_grid)
 
-        zi_grid = griddata(points, values, (xi_grid, yi_grid), method="linear")
-        zi_grid = gaussian_filter(zi_grid, sigma=1.5)
+        effective_sigma = 1.5 * (resolution / 500.0)
+        zi_grid = gaussian_filter(zi_grid, sigma=effective_sigma)
 
         # Prepare plotting metadata
         if value_range is not None:
@@ -531,40 +534,15 @@ class InverseProjectionHandler:
             vmin -= epsilon
             vmax += epsilon
 
-        colormap = plt.get_cmap(cmap)
-
-        # Create visualization with exact pixel control
-        fig = plt.figure(figsize=(1, 1), dpi=resolution)
-        ax = fig.add_axes([0, 0, 1, 1])
+        _, colormap = InverseProjectionHandler.resolve_vsup_colormap(cmap)
         norm = Normalize(vmin=vmin, vmax=vmax)
-        # Render as image over the exact extent for consistent alignment
-        ax.imshow(
-            zi_grid,
-            origin="lower",
-            extent=[x_min - x_buffer, x_max + x_buffer, y_min - y_buffer, y_max + y_buffer],
-            interpolation="bilinear",
-            cmap=colormap,
-            norm=norm,
-            aspect="auto",
-        )
+        rgba = colormap(np.clip(norm(zi_grid), 0.0, 1.0))
 
-        # Optionally mark original data points
-        if additional_coords is not None:
-            pass
-            # ax.scatter(additional_coords[:, 0], additional_coords[:, 1], s=5, c='white', alpha=0.5, marker='o')
-
-        ax.set_xticks([])
-        ax.set_yticks([])
-        ax.set_xlim(x_min - x_buffer, x_max + x_buffer)
-        ax.set_ylim(y_min - y_buffer, y_max + y_buffer)
-        plt.axis("off")
-
-        # Save to base64-encoded PNG
+        # Export exact pixel-aligned PNG without Matplotlib figure aspect letterboxing
         buf = BytesIO()
-        plt.savefig(buf, format="png", bbox_inches=None, pad_inches=0)
+        plt.imsave(buf, np.flipud(rgba), format="png")
         buf.seek(0)
         img_str = base64.b64encode(buf.read()).decode("utf-8")
-        plt.close()
 
         # Return metadata along with the image
         return {
@@ -580,33 +558,8 @@ class InverseProjectionHandler:
             "grid_points_used": len(masked_grid_coords) if additional_coords is not None else len(grid_coords),
         }
 
-    @staticmethod
-    def interpolate_brbg(t):
-        """
-        Python implementation of d3.interpolateBrBG color scheme.
-
-        Args:
-            t: Value between 0 and 1
-
-        Returns:
-            RGB color as numpy array [r, g, b] in [0, 1] range
-        """
-        # BrBG color scheme (Brown-Blue-Green) color stops
-        # Based on d3.interpolateBrBG
-        """colors = [
-            [0.329, 0.188, 0.020],  # Dark brown
-            [0.549, 0.318, 0.039],  # Brown
-            [0.749, 0.506, 0.176],  # Light brown
-            [0.874, 0.761, 0.490],  # Tan
-            [0.964, 0.909, 0.764],  # Light tan
-            [0.961, 0.961, 0.961],  # White (center)
-            [0.780, 0.917, 0.898],  # Light blue-green
-            [0.502, 0.804, 0.757],  # Blue-green
-            [0.207, 0.592, 0.561],  # Teal
-            [0.004, 0.424, 0.376],  # Dark teal
-            [0.000, 0.235, 0.188],  # Very dark teal
-        ]"""
-        colors = [
+    CIVIDIS_STOPS = np.array(
+        [
             [0.000, 0.125, 0.318],
             [0.039, 0.196, 0.416],
             [0.169, 0.267, 0.431],
@@ -618,103 +571,110 @@ class InverseProjectionHandler:
             [0.792, 0.729, 0.416],
             [0.918, 0.820, 0.337],
             [0.992, 0.918, 0.271],
-        ]
-
-        colors = np.array(colors)
-
-        # Clamp t to [0, 1]
-        t = np.clip(t, 0, 1)
-
-        # Scale t to color array indices
-        scaled_t = t * (len(colors) - 1)
-
-        # Find the two colors to interpolate between
-        idx = int(np.floor(scaled_t))
-        idx = min(idx, len(colors) - 2)  # Ensure we don't go out of bounds
-
-        # Interpolation factor
-        frac = scaled_t - idx
-
-        # Linear interpolation between the two colors
-        color1 = colors[idx]
-        color2 = colors[idx + 1]
-
-        return color1 + frac * (color2 - color1)
+        ],
+        dtype=float,
+    )
 
     @staticmethod
-    def generate_vsup_colormap(resolution=256, num_bins=5, base_brightening=0.12):
+    def normalize_color_scale_name(color_scale: str | None) -> str:
+        """Normalize user/API color_scale identifiers to canonical names."""
+        raw = (color_scale or "cividis").strip().lower()
+        aliases = {
+            "cividis": "cividis",
+            "default": "cividis",
+            "viridis": "viridis",
+            "plasma": "plasma",
+            "rdylbu": "rdylbu",
+            "rdylbu_r": "rdylbu",
+            "coolwarm": "rdylbu",
+            "rd_bu": "RdBu_r",
+            "rdbu_r": "RdBu_r",
+        }
+        if raw in aliases:
+            return aliases[raw]
+        try:
+            plt.get_cmap(color_scale)
+            return str(color_scale).strip()
+        except Exception:
+            return "cividis"
+
+    @staticmethod
+    def resolve_vsup_colormap(color_scale: str | None = "cividis"):
+        """Return (canonical_name, matplotlib Colormap) for the requested scale."""
+        canonical = InverseProjectionHandler.normalize_color_scale_name(color_scale)
+        if canonical == "cividis":
+            return canonical, LinearSegmentedColormap.from_list(
+                "vsup_cividis", InverseProjectionHandler.CIVIDIS_STOPS, N=256
+            )
+        if canonical == "viridis":
+            return canonical, plt.get_cmap("viridis")
+        if canonical == "plasma":
+            return canonical, plt.get_cmap("plasma")
+        if canonical == "rdylbu":
+            return canonical, plt.get_cmap("RdYlBu_r")
+        try:
+            return canonical, plt.get_cmap(canonical)
+        except Exception:
+            return "cividis", LinearSegmentedColormap.from_list(
+                "vsup_cividis", InverseProjectionHandler.CIVIDIS_STOPS, N=256
+            )
+
+    @staticmethod
+    def interpolate_brbg(t):
+        """Backward-compatible helper interpolating the default Cividis stops."""
+        colors = InverseProjectionHandler.CIVIDIS_STOPS
+        t_arr = np.clip(t, 0.0, 1.0)
+        scaled_t = t_arr * (len(colors) - 1)
+        idx = np.minimum(np.floor(scaled_t).astype(int), len(colors) - 2)
+        frac = (scaled_t - idx)[..., None] if np.ndim(t_arr) > 0 else (scaled_t - idx)
+        return colors[idx] + frac * (colors[idx + 1] - colors[idx])
+
+    @staticmethod
+    def quantize_vsup_tree(v: np.ndarray, u: np.ndarray, layers: int = 4, branching: int = 2):
         """
-        Generate a Value-Suppressing Uncertainty Palette matching frontend VSUP logic:
-        - Uses the projection value color scheme for prediction values
-        - Uses interpolation to white for uncertainty (matching VSUP "usl" mode)
-        - uncertainty=0 -> slightly brightened base color, uncertainty=1 -> white
-        - Optional quantization into discrete bins
-
-        Parameters:
-        -----------
-        resolution: Resolution of the colormap
-        num_bins: Number of discrete bins (set to 0 for continuous map)
-        base_brightening: White-mix factor applied even at minimum uncertainty.
-
-        Returns:
-        --------
-        colormap: (resolution x resolution x 3) RGB values in [0, 1]
+        True hierarchical VSUP binary-tree quantization:
+        merges value bins as uncertainty increases (e.g. 8 -> 4 -> 2 -> 1 for layers=4, branching=2),
+        preventing crossing X-junction step edges.
         """
-        # Create grid
-        grid = np.zeros((resolution, resolution, 3))
-        white = np.array([1.0, 1.0, 1.0])
-        low_uncertainty_whitening = float(np.clip(base_brightening, 0.0, 0.95))
+        layer_idx = np.clip(np.floor(u * layers).astype(int), 0, layers - 1)
+        n_vbins = branching ** (layers - 1 - layer_idx)
+        v_bin = np.clip(np.floor(v * n_vbins).astype(int), 0, n_vbins - 1)
+        v_q = (v_bin + 0.5) / n_vbins
+        u_q = (layer_idx + 0.5) / layers
+        return v_q, u_q
 
-        # Apply discretization if requested
-        if num_bins > 1:
-            # Create bin edges for value and uncertainty
-            value_bins = np.linspace(0, 1, num_bins + 1)
-            uncertainty_bins = np.linspace(0, 1, num_bins + 1)
-
-            # For each bin combination, calculate appropriate color
-            for i in range(num_bins):
-                for j in range(num_bins):
-                    # Bin centers
-                    v_center = (value_bins[j] + value_bins[j + 1]) / 2
-                    u_center = (uncertainty_bins[i] + uncertainty_bins[i + 1]) / 2
-
-                    # Get base color from BrBG scheme based on prediction
-                    base_color = InverseProjectionHandler.interpolate_brbg(v_center)
-
-                    # Apply uncertainty effect - interpolate with white
-                    # uncertainty=0 -> slightly brightened base color, uncertainty=1 -> white
-                    suppress = low_uncertainty_whitening + (1.0 - low_uncertainty_whitening) * u_center
-                    adjusted_color = (1.0 - suppress) * base_color + suppress * white
-
-                    # Fill the bin area with this color
-                    v_min, v_max = int(value_bins[j] * resolution), int(value_bins[j + 1] * resolution)
-                    u_min, u_max = int(uncertainty_bins[i] * resolution), int(uncertainty_bins[i + 1] * resolution)
-
-                    # Handle edge case for last bin
-                    if j == num_bins - 1:
-                        v_max = resolution
-                    if i == num_bins - 1:
-                        u_max = resolution
-
-                    grid[u_min:u_max, v_min:v_max] = adjusted_color
+    @staticmethod
+    def generate_vsup_colormap(
+        resolution: int = 256,
+        color_scale: str = "cividis",
+        mode: str = "continuous",
+        layers: int = 4,
+        branching: int = 2,
+        alpha_min: float = 0.03,
+        alpha_max: float = 0.84,
+        alpha_gamma: float = 1.35,
+    ) -> np.ndarray:
+        """
+        Generate a 2D RGBA Value-Suppressing Uncertainty Palette (resolution x resolution x 4):
+        - Axis 0 (rows): uncertainty in [0, 1]
+        - Axis 1 (cols): normalized reward value in [0, 1]
+        - RGB holds pure base color from `color_scale`; Alpha encodes confidence `(1 - u)^gamma`.
+        - `mode="continuous"` produces smooth RGBA VSUP; `mode="tree"` applies hierarchical 8->4->2->1 merging.
+        """
+        _, cmap = InverseProjectionHandler.resolve_vsup_colormap(color_scale)
+        lin = np.linspace(0.0, 1.0, resolution)
+        v_grid, u_grid = np.meshgrid(lin, lin)
+        if mode == "tree":
+            v_mapped, u_mapped = InverseProjectionHandler.quantize_vsup_tree(
+                v_grid, u_grid, layers=layers, branching=branching
+            )
         else:
-            # Continuous version (no bins)
-            for i in range(resolution):
-                u = i / (resolution - 1)  # uncertainty (0-1)
-                for j in range(resolution):
-                    v = j / (resolution - 1)  # value (0-1)
+            v_mapped, u_mapped = v_grid, u_grid
 
-                    # Get base color from BrBG scheme based on prediction
-                    base_color = InverseProjectionHandler.interpolate_brbg(v)
-
-                    # Apply uncertainty effect - interpolate with white
-                    # uncertainty=0 -> slightly brightened base color, uncertainty=1 -> white
-                    suppress = low_uncertainty_whitening + (1.0 - low_uncertainty_whitening) * u
-                    adjusted_color = (1.0 - suppress) * base_color + suppress * white
-
-                    grid[i, j] = adjusted_color
-
-        return grid
+        base_rgb = cmap(np.clip(v_mapped, 0.0, 1.0))[..., :3]
+        confidence = np.clip(1.0 - u_mapped, 0.0, 1.0) ** alpha_gamma
+        alpha = (alpha_min + (alpha_max - alpha_min) * confidence)[..., None]
+        return np.concatenate([base_rgb, np.clip(alpha, 0.0, 1.0)], axis=-1)
 
     @staticmethod
     def precompute_bivariate_interpolated_surface(
@@ -729,64 +689,83 @@ class InverseProjectionHandler:
         mask_radius=None,
         global_x_range=None,
         global_y_range=None,
+        color_scale="cividis",
+        vsup_mode="continuous",
+        show_contours=False,
+        smooth_sigma=3.5,
+        alpha_min=0.03,
+        alpha_max=0.84,
+        alpha_gamma=1.35,
+        robust_percentiles=(2.0, 98.0),
     ):
         """
-        Creates a bivariate interpolated surface combining prediction and uncertainty,
-        prioritizing original data over grid data.
+        Creates a bivariate RGBA VSUP surface combining reward prediction and uncertainty:
+        - Fills NaNs outside the convex hull BEFORE Gaussian smoothing to avoid Voronoi border blocks.
+        - Uses continuous RGBA opacity VSUP (or hierarchical VSUP tree) with configurable `color_scale`.
+        - Optionally overlays confidence-fading iso-reward contour lines (`show_contours=True`).
+        - Exports an exact pixel-aligned RGBA PNG without Matplotlib aspect-ratio letterboxing.
         """
-        # Convert to numpy arrays
-        grid_coords = np.array(grid_coords)
-        grid_predictions = np.array(grid_predictions)
-        grid_uncertainties = np.array(grid_uncertainties)
+        grid_coords = np.asarray(grid_coords, dtype=float)
+        grid_predictions = np.asarray(grid_predictions, dtype=float)
+        grid_uncertainties = np.asarray(grid_uncertainties, dtype=float)
 
-        # If we have original data points
-        if additional_coords is not None and additional_predictions is not None and additional_uncertainties is not None:
-            additional_coords = np.array(additional_coords)
-            additional_predictions = np.array(additional_predictions)
-            additional_uncertainties = np.array(additional_uncertainties)
+        if (
+            additional_coords is not None
+            and additional_predictions is not None
+            and additional_uncertainties is not None
+            and len(additional_coords) > 0
+        ):
+            additional_coords = np.asarray(additional_coords, dtype=float)
+            additional_predictions = np.asarray(additional_predictions, dtype=float)
+            additional_uncertainties = np.asarray(additional_uncertainties, dtype=float)
 
-            # Calculate optimal mask_radius if not provided
-            if mask_radius is None:
-                # Compute average distance between neighboring grid points
+            if len(grid_coords) > 0:
                 from scipy.spatial import KDTree
 
-                tree = KDTree(grid_coords)
-                distances, _ = tree.query(grid_coords, k=5)  # query k=5 nearest neighbors
-                avg_dist = np.mean(distances[:, 1:])  # exclude self-distance
-                mask_radius = avg_dist * 0.75  # 75% of average distance is a good default
+                if mask_radius is None:
+                    k_neighbors = min(5, len(grid_coords))
+                    if k_neighbors > 1:
+                        tree = KDTree(grid_coords)
+                        distances, _ = tree.query(grid_coords, k=k_neighbors)
+                        avg_dist = float(np.mean(distances[:, 1:]))
+                        mask_radius = avg_dist * 0.75
+                    else:
+                        mask_radius = 0.0
 
-            # Create a mask for grid points that should be excluded
-            grid_mask = np.ones(len(grid_coords), dtype=bool)
+                orig_tree = KDTree(additional_coords)
+                nearest_orig_dist, _ = orig_tree.query(grid_coords, k=1)
+                grid_mask = nearest_orig_dist >= mask_radius
 
-            # For each original point, mask nearby grid points
-            for orig_coord in additional_coords:
-                distances = np.sqrt(np.sum((grid_coords - orig_coord) ** 2, axis=1))
-                grid_mask = grid_mask & (distances >= mask_radius)
+                masked_grid_coords = grid_coords[grid_mask]
+                masked_grid_predictions = grid_predictions[grid_mask]
+                masked_grid_uncertainties = grid_uncertainties[grid_mask]
 
-            # Apply the mask to keep only grid points that are far from original points
-            masked_grid_coords = grid_coords[grid_mask]
-            masked_grid_predictions = grid_predictions[grid_mask]
-            masked_grid_uncertainties = grid_uncertainties[grid_mask]
-
-            # Combine masked grid points with original points
-            coords = np.vstack((masked_grid_coords, additional_coords))
-            preds = np.append(masked_grid_predictions, additional_predictions)
-            uncertainties = np.append(masked_grid_uncertainties, additional_uncertainties)
+                coords = np.vstack((masked_grid_coords, additional_coords))
+                preds = np.concatenate((masked_grid_predictions, additional_predictions))
+                uncertainties = np.concatenate((masked_grid_uncertainties, additional_uncertainties))
+            else:
+                masked_grid_coords = grid_coords
+                coords = additional_coords
+                preds = additional_predictions
+                uncertainties = additional_uncertainties
         else:
-            # If no original points, use all grid points
+            masked_grid_coords = grid_coords
             coords = grid_coords
             preds = grid_predictions
             uncertainties = grid_uncertainties
 
-        # Use global bounds if provided, otherwise compute from data
         if global_x_range is not None and global_y_range is not None:
-            x_min, x_max = global_x_range
-            y_min, y_max = global_y_range
+            x_min, x_max = float(global_x_range[0]), float(global_x_range[1])
+            y_min, y_max = float(global_y_range[0]), float(global_y_range[1])
         else:
-            x_min, x_max = min(coords[:, 0]), max(coords[:, 0])
-            y_min, y_max = min(coords[:, 1]), max(coords[:, 1])
+            x_min, x_max = float(np.min(coords[:, 0])), float(np.max(coords[:, 0]))
+            y_min, y_max = float(np.min(coords[:, 1])), float(np.max(coords[:, 1]))
 
-        # Add half-cell buffer so pixel edges align with domain edges
+        if math.isclose(x_min, x_max):
+            x_min, x_max = x_min - 0.5, x_max + 0.5
+        if math.isclose(y_min, y_max):
+            y_min, y_max = y_min - 0.5, y_max + 0.5
+
         dx = (x_max - x_min) / max(resolution - 1, 1)
         dy = (y_max - y_min) / max(resolution - 1, 1)
         x_buffer = dx / 2.0
@@ -796,14 +775,14 @@ class InverseProjectionHandler:
         yi = np.linspace(y_min - y_buffer, y_max + y_buffer, resolution)
         xi_grid, yi_grid = np.meshgrid(xi, yi)
 
-        # Perform the interpolation
-        zi_pred = griddata(coords, preds, (xi_grid, yi_grid), method=method)
-        zi_uncertainty = griddata(coords, uncertainties, (xi_grid, yi_grid), method=method)
+        # 1. Interpolate and fill NaNs BEFORE Gaussian smoothing
+        try:
+            zi_pred = griddata(coords, preds, (xi_grid, yi_grid), method=method)
+            zi_uncertainty = griddata(coords, uncertainties, (xi_grid, yi_grid), method=method)
+        except Exception:
+            zi_pred = griddata(coords, preds, (xi_grid, yi_grid), method="nearest")
+            zi_uncertainty = griddata(coords, uncertainties, (xi_grid, yi_grid), method="nearest")
 
-        zi_pred = gaussian_filter(zi_pred, sigma=1.5)
-        zi_uncertainty = gaussian_filter(zi_uncertainty, sigma=1.5)
-
-        # Fill NaN values
         if np.any(np.isnan(zi_pred)):
             zi_pred_nearest = griddata(coords, preds, (xi_grid, yi_grid), method="nearest")
             zi_pred = np.where(np.isnan(zi_pred), zi_pred_nearest, zi_pred)
@@ -812,71 +791,92 @@ class InverseProjectionHandler:
             zi_uncertainty_nearest = griddata(coords, uncertainties, (xi_grid, yi_grid), method="nearest")
             zi_uncertainty = np.where(np.isnan(zi_uncertainty), zi_uncertainty_nearest, zi_uncertainty)
 
-        # Create a color-mapped image
-        fig = plt.figure(figsize=(1, 1), dpi=resolution)
-        ax = fig.add_axes([0, 0, 1, 1])
+        effective_sigma = float(smooth_sigma) * (resolution / 500.0)
+        if effective_sigma > 0:
+            zi_pred = gaussian_filter(zi_pred, sigma=effective_sigma)
+            zi_uncertainty = gaussian_filter(zi_uncertainty, sigma=effective_sigma)
 
-        # Draw the interpolated surface
-        norm_pred = Normalize(vmin=min(preds), vmax=max(preds))
-        norm_uncertainty = Normalize(vmin=min(uncertainties), vmax=max(uncertainties))
+        # 2. Compute robust value & uncertainty ranges so outlier corners don't crush interior contrast
+        def _robust_bounds(arr: np.ndarray) -> tuple[float, float]:
+            finite = arr[np.isfinite(arr)]
+            if finite.size == 0:
+                return 0.0, 1.0
+            if robust_percentiles is not None and finite.size >= 20:
+                lo, hi = np.percentile(finite, robust_percentiles)
+                if math.isclose(float(lo), float(hi)):
+                    lo, hi = float(np.min(finite)), float(np.max(finite))
+            else:
+                lo, hi = float(np.min(finite)), float(np.max(finite))
+            if math.isclose(float(lo), float(hi)):
+                eps = abs(float(lo)) * 1e-6 + 1e-6
+                return float(lo) - eps, float(hi) + eps
+            return float(lo), float(hi)
 
-        zi_pred_norm = norm_pred(zi_pred)
-        zi_uncertainty_norm = norm_uncertainty(zi_uncertainty)
+        pred_min, pred_max = _robust_bounds(preds)
+        unc_min, unc_max = _robust_bounds(uncertainties)
 
-        # Apply bivariate colormap
-        bimap = InverseProjectionHandler.generate_vsup_colormap(resolution=resolution)
-        zi_pred_norm = norm_pred(zi_pred)
-        zi_uncertainty_norm = norm_uncertainty(zi_uncertainty)
+        zi_pred_norm = np.clip((zi_pred - pred_min) / (pred_max - pred_min), 0.0, 1.0)
+        zi_uncertainty_norm = np.clip((zi_uncertainty - unc_min) / (unc_max - unc_min), 0.0, 1.0)
 
-        zi_pred_norm = np.clip(zi_pred_norm, 0, 1)
-        zi_uncertainty_norm = np.clip(zi_uncertainty_norm, 0, 1)
+        # 3. Apply VSUP mapping (continuous RGBA opacity by default, or hierarchical binary tree)
+        canonical_scale, cmap = InverseProjectionHandler.resolve_vsup_colormap(color_scale)
+        if vsup_mode == "tree":
+            v_mapped, u_mapped = InverseProjectionHandler.quantize_vsup_tree(zi_pred_norm, zi_uncertainty_norm)
+        else:
+            v_mapped, u_mapped = zi_pred_norm, zi_uncertainty_norm
 
-        idx_x = (zi_pred_norm * (resolution - 1)).astype(int)
-        idx_y = (zi_uncertainty_norm * (resolution - 1)).astype(int)
-        rgb = bimap[idx_y, idx_x]
+        base_rgb = cmap(v_mapped)[..., :3]
+        confidence = np.clip(1.0 - u_mapped, 0.0, 1.0) ** alpha_gamma
+        fill_alpha = alpha_min + (alpha_max - alpha_min) * confidence
 
-        ax.imshow(
-            rgb,
-            origin="lower",
-            extent=[x_min - x_buffer, x_max + x_buffer, y_min - y_buffer, y_max + y_buffer],
-            interpolation="bilinear",
-        )
+        # 4. Optionally bake confidence-fading iso-reward contours directly into RGBA
+        if show_contours:
+            levels = np.linspace(0.1, 0.9, 9)
+            grad_mag = np.hypot(np.gradient(zi_pred_norm, axis=0), np.gradient(zi_pred_norm, axis=1))
+            valid_grad = grad_mag > 1e-4
+            contour_mask = np.zeros_like(zi_pred_norm, dtype=float)
+            safe_grad = np.maximum(grad_mag, 1e-5)
+            for lv in levels:
+                dist_px = np.where(valid_grad, np.abs(zi_pred_norm - lv) / safe_grad, 1e6)
+                contour_mask = np.maximum(contour_mask, np.clip(1.25 - dist_px, 0.0, 1.0))
 
-        # Optionally mark original data points
-        if additional_coords is not None:
-            pass
-            # ax.scatter(additional_coords[:, 0], additional_coords[:, 1], s=5, c='white', alpha=0.5, marker='o')
+            conf_weight = np.clip(1.0 - zi_uncertainty_norm, 0.0, 1.0) ** 1.4
+            stroke_alpha = 0.52 * contour_mask * conf_weight
+            stroke_rgb = np.array([0.08, 0.12, 0.18], dtype=float)[None, None, :]
 
-        ax.set_xticks([])
-        ax.set_yticks([])
-        ax.set_xlim(x_min - x_buffer, x_max + x_buffer)
-        ax.set_ylim(y_min - y_buffer, y_max + y_buffer)
-        plt.axis("off")
+            out_alpha = stroke_alpha + fill_alpha * (1.0 - stroke_alpha)
+            out_rgb = (
+                stroke_rgb * stroke_alpha[..., None]
+                + base_rgb * (fill_alpha * (1.0 - stroke_alpha))[..., None]
+            ) / np.maximum(out_alpha[..., None], 1e-6)
+            rgba = np.concatenate([np.clip(out_rgb, 0.0, 1.0), np.clip(out_alpha[..., None], 0.0, 1.0)], axis=-1)
+        else:
+            rgba = np.concatenate([np.clip(base_rgb, 0.0, 1.0), np.clip(fill_alpha[..., None], 0.0, 1.0)], axis=-1)
 
-        # Save to base64-encoded PNG
+        # 5. Export exact pixel-aligned RGBA PNG (flipud puts y_max at top row 0, zero letterboxing)
         buf = BytesIO()
-        plt.savefig(buf, format="png", bbox_inches=None, pad_inches=0)
+        plt.imsave(buf, np.flipud(rgba), format="png")
         buf.seek(0)
-
         img_str = base64.b64encode(buf.read()).decode("utf-8")
-        plt.close()
 
-        # Return metadata with additional information
         return {
             "image": img_str,
-            "min_value": float(min(preds)),
-            "max_value": float(max(preds)),
-            "prediction_min_value": float(np.min(preds)),
-            "prediction_max_value": float(np.max(preds)),
-            "uncertainty_min_value": float(np.min(uncertainties)),
-            "uncertainty_max_value": float(np.max(uncertainties)),
+            "min_value": float(pred_min),
+            "max_value": float(pred_max),
+            "prediction_min_value": float(pred_min),
+            "prediction_max_value": float(pred_max),
+            "uncertainty_min_value": float(unc_min),
+            "uncertainty_max_value": float(unc_max),
+            "color_scale": canonical_scale,
+            "show_contours": bool(show_contours),
+            "vsup_mode": vsup_mode,
             "x_range": [float(x_min) - x_buffer, float(x_max) + x_buffer],
             "y_range": [float(y_min) - y_buffer, float(y_max) + y_buffer],
             "point_count": len(coords),
             "interpolation_method": method,
             "mask_radius": float(mask_radius) if mask_radius is not None else None,
             "original_points_count": len(additional_coords) if additional_coords is not None else 0,
-            "grid_points_used": len(masked_grid_coords) if additional_coords is not None else len(grid_coords),
+            "grid_points_used": len(masked_grid_coords),
         }
 
 

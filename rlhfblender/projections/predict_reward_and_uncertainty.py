@@ -266,14 +266,27 @@ class RewardUncertaintyPredictor:
             obs_tensor = torch.as_tensor(observations, device=self.device, dtype=torch.float)
 
             # Handle actions based on their type (discrete vs continuous)
-            if len(actions.shape) == 1 or (len(actions.shape) == 2 and actions.shape[1] == 1):
-                # Discrete actions
-                if action_space_size is None:
-                    # Estimate action space size from actions
-                    action_space_size = int(np.max(actions)) + 1
-                action_tensor = self._one_hot_encode_actions(actions, action_space_size)
+            inferred_discrete_n: int | None = action_space_size
+            if inferred_discrete_n is None:
+                if self.policy_model is not None and hasattr(getattr(self.policy_model, "action_space", None), "n"):
+                    inferred_discrete_n = int(self.policy_model.action_space.n)
+                elif hasattr(self.reward_model, "hparams") and "input_spaces" in self.reward_model.hparams:
+                    _, rm_action_space = self.reward_model.hparams["input_spaces"]
+                    if hasattr(rm_action_space, "n"):
+                        inferred_discrete_n = int(rm_action_space.n)
+
+            if inferred_discrete_n is not None and (
+                len(actions.shape) == 1 or (len(actions.shape) == 2 and actions.shape[1] == 1)
+            ):
+                action_tensor = self._one_hot_encode_actions(np.squeeze(actions, axis=-1) if len(actions.shape) == 2 else actions, inferred_discrete_n)
+            elif len(actions.shape) == 1 or (
+                len(actions.shape) == 2 and actions.shape[1] == 1 and np.issubdtype(np.asarray(actions).dtype, np.integer)
+            ):
+                # Discrete actions without policy/RM metadata
+                inferred_discrete_n = int(np.max(actions)) + 1
+                action_tensor = self._one_hot_encode_actions(actions, inferred_discrete_n)
             else:
-                # Continuous actions
+                # Continuous actions (or already one-hot encoded discrete actions)
                 action_tensor = torch.as_tensor(actions, device=self.device, dtype=torch.float)
 
             # Reshape for reward model if needed based on model's expected input format
@@ -739,46 +752,51 @@ class RewardUncertaintyPredictor:
 
 def load_episodes(episode_path: str) -> dict[str, np.ndarray]:
     """
-    Load episode data from an NPZ file
-
-    Args:
-        episode_path: Path to the episode NPZ file
-
-    Returns:
-        Dictionary with episode data
+    Load episode data from an NPZ file or benchmark directory.
     """
     print(f"Loading episode data from {episode_path}")
 
-    # either episode_path is a directory or a file:
-    # if it is a file load it directly
-    # if it is a directory, the episodes are saved as benchmark_<episode_num>.npz (in this case load all in order and concatenate)
     if os.path.isdir(episode_path):
-        # Get all NPZ files in the directory
-        episode_files = sorted(Path(episode_path).glob("benchmark_*.npz"))
+        dir_obj = Path(episode_path)
+        raw_files = list(dir_obj.glob("benchmark_*.npz"))
+        if not raw_files and (dir_obj / "start_0").is_dir():
+            raw_files = list((dir_obj / "start_0").glob("benchmark_*.npz"))
+
+        def _ep_sort_key(p: Path) -> tuple[int, str]:
+            parts = p.stem.split("_")
+            if len(parts) >= 2 and parts[-1].isdigit():
+                return (int(parts[-1]), p.name)
+            return (10**9, p.name)
+
+        episode_files = sorted(raw_files, key=_ep_sort_key)
         if not episode_files:
             raise ValueError(f"No NPZ files found in directory: {episode_path}")
 
-        # Load all episodes and concatenate
-        episode_data = []
-        for file in episode_files:
-            data = np.load(file, allow_pickle=True)
-            episode_data.append(data)
-
-        # Concatenate all loaded data, be aware that the npz has multiple keys and arrays
-        # We will concatenate the arrays for each key
+        episode_data_list = [np.load(file, allow_pickle=True) for file in episode_files]
         concatenated_data = {}
-        for key in episode_data[0].files:
-            concatenated_data[key] = np.concatenate([data[key] for data in episode_data], axis=0)
+        for key in episode_data_list[0].files:
+            concatenated_data[key] = np.concatenate([data[key] for data in episode_data_list], axis=0)
+        for data in episode_data_list:
+            data.close()
         episode_data = concatenated_data
     elif os.path.isfile(episode_path):
-        data = np.load(episode_path, allow_pickle=True)
-
-        # Convert to dict to make it easier to work with
-        episode_data = {}
-        for key in data.files:
-            episode_data[key] = data[key]
+        with np.load(episode_path, allow_pickle=True) as data:
+            episode_data = {key: data[key] for key in data.files}
     else:
         raise ValueError(f"Invalid episode path: {episode_path}. Must be a file or directory.")
+
+    from rlhfblender.data_collection.llm_text_trajectory_env import (
+        is_text_environment_id,
+        restore_text_terminal_observations,
+    )
+
+    path_parts = [p for p in Path(episode_path).parts]
+    if any(is_text_environment_id(part) for part in path_parts) and "obs" in episode_data:
+        episode_data["obs"] = restore_text_terminal_observations(
+            episode_data["obs"],
+            episode_data.get("dones"),
+            episode_data.get("infos"),
+        )
 
     return episode_data
 
@@ -788,20 +806,18 @@ def process_env_name(env_name: str) -> str:
     return env_name.replace("/", "_").replace(":", "_")
 
 
-def get_episode_file_path(env_name: str, benchmark_id: int, checkpoint_step: int) -> str:
-    """
-    Generate file path for a specific episode
+def get_episode_file_path(env_name: str, benchmark_id: int, checkpoint_step: int, start_id: int = 0) -> str:
+    """Generate benchmark directory path for a specific checkpoint and starting position."""
+    from rlhfblender.utils.benchmark_paths import get_benchmark_dir
 
-    Args:
-        env_name: Environment name
-        benchmark_id: Benchmark ID
-        checkpoint_step: Checkpoint step
-
-    Returns:
-        Path to the episode file
-    """
-    return os.path.join(
-        "data", "episodes", process_env_name(env_name), f"{process_env_name(env_name)}_{benchmark_id}_{checkpoint_step}"
+    return str(
+        get_benchmark_dir(
+            category="episodes",
+            env_name=env_name,
+            benchmark_id=benchmark_id,
+            checkpoint_step=checkpoint_step,
+            start_id=start_id,
+        )
     )
 
 

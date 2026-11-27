@@ -127,6 +127,7 @@ class JointProjectionComputer:
         transition_embedding: bool = True,
         feature_embedding: bool = True,
         additional_gym_packages: List[str] = None,
+        start_id: int | None = None,
     ):
         self.experiment_name = experiment_name
         self.checkpoints = checkpoints
@@ -139,6 +140,7 @@ class JointProjectionComputer:
         self.transition_embedding = transition_embedding
         self.feature_embedding = feature_embedding
         self.additional_gym_packages = additional_gym_packages or []
+        self.start_id = int(start_id) if start_id is not None else None
 
         # Will be filled during execution
         self.db_experiment = None
@@ -169,34 +171,62 @@ class JointProjectionComputer:
         episode_data_list = []
         checkpoint_episode_counts = []
 
+        from rlhfblender.utils.benchmark_paths import list_available_start_ids
+
         for checkpoint in self.checkpoints:
             logger.info(f"Loading data for checkpoint {checkpoint}...")
 
-            # Find available episodes for this checkpoint
-            episode_nums = get_available_episodes(experiment=self.db_experiment, checkpoint_step=checkpoint)
+            target_starts = (
+                [self.start_id]
+                if self.start_id is not None
+                else (list_available_start_ids(self.env_name, self.db_experiment.id, checkpoint) or [0])
+            )
+            episodes: list[EpisodeID] = []
+            for sid in target_starts:
+                episode_nums = get_available_episodes(
+                    experiment=self.db_experiment,
+                    checkpoint_step=checkpoint,
+                    start_id=sid,
+                )
+                for episode_num in episode_nums:
+                    episodes.append(
+                        EpisodeID(
+                            env_name=self.env_name,
+                            benchmark_type="random" if self.db_experiment.framework == "random" else "trained",
+                            benchmark_id=self.db_experiment.id,
+                            checkpoint_step=checkpoint,
+                            start_id=sid,
+                            episode_num=episode_num,
+                        )
+                    )
 
-            if not episode_nums:
+            if not episodes:
                 logger.warning(f"No episodes found for checkpoint {checkpoint}, skipping...")
                 episode_data_list.append({})
                 checkpoint_episode_counts.append(0)
                 continue
 
-            logger.info(f"Found {len(episode_nums)} episodes")
-
-            # Create episode IDs
-            episodes = [
-                EpisodeID(
-                    env_name=self.env_name,
-                    benchmark_type="random" if self.db_experiment.framework == "random" else "trained",
-                    benchmark_id=self.db_experiment.id,
-                    checkpoint_step=checkpoint,
-                    episode_num=episode_num,
-                )
-                for episode_num in episode_nums
-            ]
+            logger.info(f"Found {len(episodes)} episodes across start_ids={target_starts}")
 
             # Load episode data
             episode_data = await load_episode_data(episodes)
+            proj_norm_cfg = (self.environment_config or {}).get("projection_normalization")
+            if proj_norm_cfg is None:
+                from rlhfblender.data_collection.llm_text_trajectory_env import (
+                    DEFAULT_TEXT_PROJECTION_NORMALIZATION,
+                    is_text_environment_id,
+                )
+
+                if is_text_environment_id(self.env_name):
+                    proj_norm_cfg = DEFAULT_TEXT_PROJECTION_NORMALIZATION
+            if isinstance(proj_norm_cfg, dict) and proj_norm_cfg.get("enabled", True) and len(episode_data.get("obs", [])) > 0:
+                from rlhfblender.utils.obs_normalization import StructuredObsNormalizer
+                from rlhfblender.utils.observations import numeric_observations
+
+                episode_data = {
+                    **episode_data,
+                    "obs": StructuredObsNormalizer(proj_norm_cfg).transform_batch(numeric_observations(episode_data["obs"])),
+                }
             episode_data_list.append(episode_data)
             checkpoint_episode_counts.append(len(episode_data["obs"]) if "obs" in episode_data else 0)
 
@@ -294,7 +324,11 @@ class JointProjectionComputer:
         """
         Save the joint projection model and results. Returns metadata path.
         """
-        joint_filename = f"{self.env_name}_{self.db_experiment.id}_joint_{self.projection_method}_{min(self.checkpoints)}_{max(self.checkpoints)}"
+        start_tag = f"_s{self.start_id}" if self.start_id is not None else ""
+        joint_filename = (
+            f"{self.env_name}_{self.db_experiment.id}_joint_{self.projection_method}"
+            f"{start_tag}_{min(self.checkpoints)}_{max(self.checkpoints)}"
+        )
 
         # Save the fitted projection handler
         handler_path = JOINT_PROJECTIONS_DIR / f"{joint_filename}_handler.pkl"
@@ -323,6 +357,7 @@ class JointProjectionComputer:
             "experiment_id": self.db_experiment.id,
             "env_name": self.env_name,
             "checkpoints": self.checkpoints,
+            "start_id": self.start_id,
             "projection_method": self.projection_method,
             "projection_props": self.projection_props,
             "sequence_length": self.sequence_length,

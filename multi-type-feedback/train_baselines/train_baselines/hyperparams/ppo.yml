@@ -122,7 +122,7 @@ LunarLander-v3:
   n_epochs: 4
   ent_coef: 0.01
 
-LunarLanderContinuous-v2:
+LunarLanderContinuous-v2: &lunarlander-cont-defaults
   n_envs: 16
   n_timesteps: !!float 1e6
   policy: 'MlpPolicy'
@@ -132,6 +132,9 @@ LunarLanderContinuous-v2:
   gamma: 0.999
   n_epochs: 4
   ent_coef: 0.01
+
+LunarLanderContinuous-v3:
+  <<: *lunarlander-cont-defaults
 
 # Tuned
 HalfCheetahBulletEnv-v0: &pybullet-defaults
@@ -625,6 +628,57 @@ roundabout-v0:
 
 merge-v0:
     <<: *highway-defaults
+
+highway-merge-v0:
+    <<: *highway-defaults
+
+highway-intersection-v1:
+    normalize: True
+    policy: 'MlpPolicy'
+    policy_kwargs: "dict(
+        net_arch=dict(pi=[256, 256], vf=[256, 256])
+    )"
+    n_envs: 16
+    batch_size: 128
+    n_steps: 128
+    n_epochs: 10
+    learning_rate: !!float 3e-4
+    gamma: 0.95
+    gae_lambda: 0.92
+    n_timesteps: !!float 1e5
+
+llm-chunk-traj-v0:
+    policy: 'MlpPolicy'
+    policy_kwargs: "dict(
+        net_arch=dict(pi=[128, 128], vf=[128, 128])
+    )"
+    n_envs: 16
+    batch_size: 64
+    n_steps: 64
+    n_epochs: 10
+    learning_rate: !!float 3e-4
+    gamma: 0.98
+    gae_lambda: 0.95
+    ent_coef: 0.01
+    n_timesteps: !!float 5e4
+
+dash-driving-v0:
+    normalize: True
+    policy: 'MlpPolicy'
+    n_envs: 1
+    n_steps: 512
+    batch_size: 64
+    n_epochs: 10
+    gamma: 0.99
+    gae_lambda: 0.95
+    learning_rate: !!float 3e-4
+    clip_range: 0.2
+    ent_coef: 0.0
+    vf_coef: 0.5
+    max_grad_norm: 0.5
+    use_sde: True
+    sde_sample_freq: 4
+    n_timesteps: !!float 2.5e4
 
 metaworld-sweep-into-v3: &metaworld-defaults
     normalize: True

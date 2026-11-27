@@ -29,15 +29,13 @@ class LunarLanderSaveLoadWrapper(gym.Wrapper):
         self.FPS = FPS
         self.LEG_DOWN = LEG_DOWN
 
-        print("DOING THE WRAP")
-
     def get_state(self):
         """
         Save the essential state of the LunarLander.
         Returns a dictionary containing the state and (optionally) an observation.
         """
         if self.unwrapped.lander is None:
-            raise ValueError("Lander does not exist. Cannot save state.")
+            self.env.reset()
         state = {
             "lander": {
                 "position": (
@@ -65,6 +63,9 @@ class LunarLanderSaveLoadWrapper(gym.Wrapper):
                 self.unwrapped.torque_idx if self.unwrapped.enable_wind else None
             ),
             "prev_shaping": self.unwrapped.prev_shaping,
+            "helipad_y": float(self.unwrapped.helipad_y),
+            "helipad_x1": float(getattr(self.unwrapped, "helipad_x1", 0.0)),
+            "helipad_x2": float(getattr(self.unwrapped, "helipad_x2", 0.0)),
         }
         return state
 
@@ -76,6 +77,15 @@ class LunarLanderSaveLoadWrapper(gym.Wrapper):
         """
         if state is None:
             raise ValueError("No state provided for loading.")
+        if self.unwrapped.lander is None:
+            self.env.reset()
+
+        if "helipad_y" in state:
+            self.unwrapped.helipad_y = float(state["helipad_y"])
+        if "helipad_x1" in state and hasattr(self.unwrapped, "helipad_x1"):
+            self.unwrapped.helipad_x1 = float(state["helipad_x1"])
+        if "helipad_x2" in state and hasattr(self.unwrapped, "helipad_x2"):
+            self.unwrapped.helipad_x2 = float(state["helipad_x2"])
 
         # Restore lander state.
         lander_state = state["lander"]
@@ -83,6 +93,7 @@ class LunarLanderSaveLoadWrapper(gym.Wrapper):
         self.unwrapped.lander.angle = lander_state["angle"]
         self.unwrapped.lander.linearVelocity = lander_state["linearVelocity"]
         self.unwrapped.lander.angularVelocity = lander_state["angularVelocity"]
+        self.unwrapped.lander.awake = True
 
         # Restore legs state.
         legs_state = state["legs"]
@@ -92,6 +103,7 @@ class LunarLanderSaveLoadWrapper(gym.Wrapper):
             leg.position = saved_leg["position"]
             leg.angle = saved_leg["angle"]
             leg.ground_contact = saved_leg["ground_contact"]
+            leg.awake = True
 
         if self.unwrapped.enable_wind:
             self.unwrapped.wind_idx = state.get("wind_idx", self.unwrapped.wind_idx)

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import http.server
 import os
 import threading
 from concurrent.futures import Future
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -12,6 +15,38 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 from PIL import Image
+
+
+_LOCAL_DIST_SERVER_LOCK = threading.Lock()
+_LOCAL_DIST_SERVER: http.server.ThreadingHTTPServer | None = None
+_LOCAL_DIST_PORT: int | None = None
+
+
+def _ensure_local_dash_dist_url(ui_mode: str = "gym") -> str | None:
+    """Start a lightweight background HTTP server for `dash-rl-env/dist` if available."""
+    global _LOCAL_DIST_SERVER, _LOCAL_DIST_PORT
+    dist_dir = Path(__file__).resolve().parents[2] / "dash-rl-env" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        return None
+
+    with _LOCAL_DIST_SERVER_LOCK:
+        if _LOCAL_DIST_SERVER is None:
+
+            class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    pass
+
+            handler = functools.partial(_QuietHandler, directory=str(dist_dir))
+            _LOCAL_DIST_SERVER = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            _LOCAL_DIST_PORT = int(_LOCAL_DIST_SERVER.server_address[1])
+            thread = threading.Thread(
+                target=_LOCAL_DIST_SERVER.serve_forever,
+                name="dash-local-dist-server",
+                daemon=True,
+            )
+            thread.start()
+
+        return f"http://127.0.0.1:{_LOCAL_DIST_PORT}?ui={ui_mode}"
 
 
 class _DashRuntime:
@@ -93,11 +128,13 @@ class _DashRuntime:
 
         self._page = await self._context.new_page()
 
-        # Some setups expose only one loopback hostname. Try both localhost and 127.0.0.1.
+        # Some setups expose only one loopback hostname. Try both localhost and 127.0.0.1,
+        # then fall back to serving built `dash-rl-env/dist` locally when available.
         last_error: Exception | None = None
         tried_urls = self._candidate_urls(self.url)
+        retries_per_url = 30 if os.environ.get("DASH_PLAYER_URL") else 3
         for candidate in tried_urls:
-            for _ in range(30):
+            for _ in range(retries_per_url):
                 try:
                     await self._page.goto(candidate, wait_until="domcontentloaded")
                     self.resolved_url = candidate
@@ -105,9 +142,20 @@ class _DashRuntime:
                     break
                 except Exception as exc:  # noqa: BLE001
                     last_error = exc
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.2)
             if last_error is None:
                 break
+
+        if last_error is not None:
+            fallback_url = _ensure_local_dash_dist_url(ui_mode=os.environ.get("DASH_UI_MODE") or "gym")
+            if fallback_url:
+                tried_urls.append(fallback_url)
+                try:
+                    await self._page.goto(fallback_url, wait_until="domcontentloaded")
+                    self.resolved_url = fallback_url
+                    last_error = None
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
 
         if last_error is not None:
             tried = ", ".join(tried_urls)
@@ -145,6 +193,50 @@ class _DashRuntime:
 
     def env_step(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._submit(self._page.evaluate("(a) => window.simulator.envStep(a)", payload))
+
+    def capture_state_snapshot(self) -> dict[str, Any] | None:
+        return self._submit(
+            self._page.evaluate(
+                """
+                () => {
+                    if (!window.simulator || typeof window.simulator._captureStateSnapshot !== 'function') {
+                        return null;
+                    }
+                    return window.simulator._captureStateSnapshot();
+                }
+                """
+            )
+        )
+
+    def restore_state_snapshot(
+        self,
+        snapshot: dict[str, Any] | None,
+        reset_options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._submit(
+            self._page.evaluate(
+                """
+                ({ snapshot, resetOptions }) => {
+                    if (resetOptions && Object.keys(resetOptions).length > 0) {
+                        window.simulator.envReset(resetOptions);
+                    }
+                    if (snapshot && typeof window.simulator._applyStateSnapshot === 'function') {
+                        window.simulator._applyStateSnapshot(snapshot);
+                        window.simulator.pauseScenario();
+                        window.simulator.rlEpisodeStep = 0;
+                        window.simulator.rlLastSteer = 0;
+                        const laneInfo = window.simulator._laneInfoForPose ? window.simulator._laneInfoForPose() : null;
+                        window.simulator.rlLastStation = laneInfo ? (Number(laneInfo.station) || 0) : 0;
+                    }
+                    return {
+                        observation: window.simulator._buildObservation(),
+                        info: { mode: window.simulator.carControllerMode }
+                    };
+                }
+                """,
+                {"snapshot": snapshot, "resetOptions": reset_options or {}},
+            )
+        )
 
     def screenshot_png(self) -> bytes:
         return self._submit(self._page.screenshot(type="png"))
@@ -278,10 +370,13 @@ class DashDrivingGymEnv(gym.Env):
         reset_options = dict(self.default_reset_options)
         if options:
             reset_options.update(options)
+        self._current_reset_options = dict(reset_options)
 
         result = self._runtime.env_reset(reset_options)
         self._last_obs = self._obs_to_array(result.get("observation", {}))
         info = result.get("info", {}) if isinstance(result, dict) else {}
+        if "scenarioName" in reset_options:
+            info = {**info, "scenarioName": reset_options["scenarioName"]}
         return self._last_obs.copy(), info
 
     def step(self, action):
@@ -299,15 +394,38 @@ class DashDrivingGymEnv(gym.Env):
         return self._last_obs.copy(), reward, terminated, truncated, info
 
     def save_state(self):
-        # Simulator-level serialization is optional; use observation fallback for compatibility.
-        return {"observation": self._last_obs.copy()}
+        snapshot = None
+        if self._runtime is not None:
+            try:
+                snapshot = self._runtime.capture_state_snapshot()
+            except Exception:
+                snapshot = None
+        return {
+            "observation": self._last_obs.copy(),
+            "reset_options": dict(getattr(self, "_current_reset_options", self.default_reset_options)),
+            "simulator_snapshot": snapshot,
+        }
 
     def get_state(self):
         # Used by SaveResetEnvWrapper to avoid deepcopy of environment internals.
         return self.save_state()
 
     def load_state(self, state):
-        # State restoration is not yet available in the iframe integration.
+        if isinstance(state, dict) and ("simulator_snapshot" in state or "reset_options" in state):
+            self._ensure_runtime()
+            reset_opts = dict(state.get("reset_options") or self.default_reset_options)
+            self._current_reset_options = dict(reset_opts)
+            snapshot = state.get("simulator_snapshot")
+            try:
+                result = self._runtime.restore_state_snapshot(snapshot=snapshot, reset_options=reset_opts)
+                saved_obs = state.get("observation")
+                if saved_obs is not None and snapshot is not None:
+                    self._last_obs = np.asarray(saved_obs, dtype=np.float32).copy()
+                else:
+                    self._last_obs = self._obs_to_array(result.get("observation", {}))
+                return self._last_obs.copy()
+            except Exception:
+                pass
         obs = state.get("observation") if isinstance(state, dict) else None
         if obs is not None:
             self._last_obs = np.asarray(obs, dtype=np.float32)
@@ -315,7 +433,7 @@ class DashDrivingGymEnv(gym.Env):
 
     def set_state(self, state):
         # Used by SaveResetEnvWrapper.
-        self.load_state(state)
+        return self.load_state(state)
 
     def __getstate__(self):
         """
@@ -353,3 +471,16 @@ class DashDrivingGymEnv(gym.Env):
         self._browser = None
         self._playwright = None
         self._page = None
+
+
+def register_dash_driving_envs() -> None:
+    """Idempotently register the Dash driving Gymnasium environment."""
+    if "dash-driving-v0" not in gym.envs.registry:
+        gym.register(
+            id="dash-driving-v0",
+            entry_point="rlhfblender.data_collection.dash_driving_gym_env:DashDrivingGymEnv",
+            max_episode_steps=300,
+        )
+
+
+register_dash_driving_envs()

@@ -25,7 +25,36 @@ def create_parser() -> argparse.ArgumentParser:
         help="The algorithm used for training. Defaults to None (e.g. when benchmarking with a random model).",
         default=None,
     )
-    parser.add_argument("--num-episodes", type=int, help="The number of episodes to run.", default=10)
+    parser.add_argument(
+        "--num-episodes",
+        type=int,
+        help="Number of rollouts (L) to record per starting position.",
+        default=8,
+    )
+    parser.add_argument(
+        "--num-start-states",
+        type=int,
+        help="Number of distinct starting positions/prompts (K) sampled per checkpoint.",
+        default=3,
+    )
+    parser.add_argument(
+        "--start-state-seeds",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional explicit RNG seeds for the K starting positions.",
+    )
+    parser.add_argument(
+        "--start-state-specs",
+        type=str,
+        default=None,
+        help="Optional JSON array of starting position specs (labels, seeds, reset_options).",
+    )
+    parser.add_argument(
+        "--force-regenerate",
+        action="store_true",
+        help="Overwrite existing benchmark data for the target checkpoints and starting positions.",
+    )
     parser.add_argument(
         "--max-steps-per-episode",
         type=int,
@@ -117,8 +146,9 @@ def create_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--consistent-start-state",
-        action="store_true",
-        help="Use the same start state across all checkpoints for consistent comparison.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Share each starting state across rollouts and checkpoints (default: True).",
     )
     parser.add_argument(
         "--train-reward-models",
@@ -197,8 +227,10 @@ def parse_environment_config(args: argparse.Namespace, parser: argparse.Argument
             parser.error("--env-config must be a JSON object")
         if "env_kwargs" in config and not isinstance(config["env_kwargs"], dict):
             parser.error("env_kwargs in --env-config must be a JSON object")
-        if "env_wrapper" in config and not isinstance(config["env_wrapper"], str):
-            parser.error("env_wrapper in --env-config must be an import path string")
+        if "env_wrapper" in config and not isinstance(config["env_wrapper"], (str, list, dict)):
+            parser.error("env_wrapper in --env-config must be an import path string, list, or wrapper dict")
+        if "observation_normalization" in config and not isinstance(config["observation_normalization"], dict):
+            parser.error("observation_normalization in --env-config must be a JSON object")
     for kwarg in args.env_kwargs:
         key, separator, value = kwarg.partition(":")
         if not separator or not key:
@@ -262,6 +294,16 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
+    start_state_specs = None
+    if args.start_state_specs:
+        try:
+            parsed_specs = json.loads(args.start_state_specs)
+        except json.JSONDecodeError as exc:
+            parser.error(f"--start-state-specs must be a JSON array: {exc}")
+        if not isinstance(parsed_specs, list):
+            parser.error("--start-state-specs must be a JSON array of objects")
+        start_state_specs = parsed_specs
+
     benchmark_dicts = []
     for checkpoint in checkpoints:
         use_random_policy = args.random or checkpoint == "0"
@@ -272,12 +314,16 @@ def main(argv: list[str] | None = None) -> int:
                 "exp": args.exp,
                 "checkpoint_step": checkpoint,
                 "n_episodes": args.num_episodes,
+                "num_start_states": max(1, int(args.num_start_states)),
+                "start_state_seeds": args.start_state_seeds,
+                "start_state_specs": start_state_specs,
+                "force_overwrite": bool(args.force_regenerate),
                 "path": model_path,
                 "env_kwargs": env_kwargs,
                 "environment_config": environment_config,
                 "project": args.project,
                 "framework": "random" if use_random_policy else args.framework,
-                "consistent_start_state": args.consistent_start_state,
+                "consistent_start_state": bool(args.consistent_start_state),
                 "max_steps": args.max_steps_per_episode,
                 "train_reward_model": (
                     args.train_reward_models

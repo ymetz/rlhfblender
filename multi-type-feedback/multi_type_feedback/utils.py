@@ -53,18 +53,21 @@ class TrainingUtils:
         env_name: str, seed: Optional[int] = None, env_kwargs: Optional[Dict[str, Any]] = None, save_reset_wrapper: bool = True
     ) -> gym.Env | SaveResetEnvWrapper:
         """Create and configure the environment based on the environment name."""
+        raw_kwargs = dict(env_kwargs or {})
+        obs_norm_cfg = raw_kwargs.pop("observation_normalization", None)
+
         if "procgen" in env_name:
             _, short_name, _ = env_name.split("-")
             environment = Gym3ToGymnasium(ProcgenGym3Env(num=1, env_name=short_name))
             environment = TransformObservation(environment, lambda obs: obs["rgb"], environment.observation_space)
         elif "ALE/" in env_name:
-            environment = FrameStackObservation(AtariWrapper(gym.make(env_name, **(env_kwargs or {}))), 4)
+            environment = FrameStackObservation(AtariWrapper(gym.make(env_name, **raw_kwargs)), 4)
             environment = TransformObservation(environment, lambda obs: obs.squeeze(-1), environment.observation_space)
         elif "MiniGrid" in env_name:
-            environment = FlatObsWrapper(gym.make(env_name, **(env_kwargs or {})))
+            environment = FlatObsWrapper(gym.make(env_name, **raw_kwargs))
         elif "metaworld" in env_name:
             environment_name = env_name.replace("metaworld-", "")
-            mw_kwargs = {"disable_env_checker": True, **(env_kwargs or {})}
+            mw_kwargs = {"disable_env_checker": True, **raw_kwargs}
             environment = gym.make(
                 "Meta-World/MT1",
                 env_name=environment_name,
@@ -72,7 +75,24 @@ class TrainingUtils:
                 **mw_kwargs,
             )
         else:
-            environment = gym.make(env_name, **(env_kwargs or {}))
+            if env_name.startswith("dash-driving"):
+                import importlib
+
+                importlib.import_module("rlhfblender.data_collection.dash_driving_gym_env")
+            elif env_name.startswith("llm-"):
+                import importlib
+
+                importlib.import_module("rlhfblender.data_collection.llm_text_trajectory_env")
+            elif env_name.startswith("highway-"):
+                import importlib
+
+                importlib.import_module("rlhfblender.data_collection.highway_traffic_env")
+            environment = gym.make(env_name, **raw_kwargs)
+
+        if isinstance(obs_norm_cfg, dict) and obs_norm_cfg.get("enabled", True):
+            from rlhfblender.utils.obs_normalization import StructuredObsNormWrapper
+
+            environment = StructuredObsNormWrapper(environment, config=obs_norm_cfg)
 
         if save_reset_wrapper:
             environment = SaveResetEnvWrapper(environment)
@@ -300,11 +320,11 @@ class L2RegulationCallback(pytorch_lightning.Callback):
         loss_ratio = val_loss / self.train_loss
 
         # Adjust L2 regularization based on validation/training loss ratio
-        if loss_ratio < self.min_ratio:
-            # Increase regularization if validation is too far from training
+        if loss_ratio > self.max_ratio:
+            # Increase regularization when validation loss is much higher than training loss (overfitting)
             self.current_l2 = min(1.0, self.current_l2 * 1.2)
-        elif loss_ratio > self.max_ratio:
-            # Reduce regularization if validation is too close to training
+        elif loss_ratio < self.min_ratio:
+            # Reduce regularization when validation loss is close to or below training loss
             self.current_l2 = max(1e-6, self.current_l2 * 0.8)
 
         # Log current L2 value

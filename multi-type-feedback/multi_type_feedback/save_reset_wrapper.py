@@ -167,9 +167,21 @@ class SaveResetEnvWrapper(gym.Wrapper):
                     if isinstance(wrapper, gym.ObservationWrapper):
                         obs = wrapper.observation(obs)
         elif hasattr(self.env, "set_state"):
-            self.env.set_state(state)
+            recomputed = self.env.set_state(state)
+            if obs is None and recomputed is not None:
+                obs = recomputed
         elif hasattr(u, "set_state"):
-            u.set_state(state)
+            recomputed = u.set_state(state)
+            if obs is None and recomputed is not None:
+                obs = recomputed
+                wrappers = []
+                wrapped = self.env
+                while isinstance(wrapped, gym.Wrapper):
+                    wrappers.append(wrapped)
+                    wrapped = wrapped.env
+                for wrapper in reversed(wrappers):
+                    if isinstance(wrapper, gym.ObservationWrapper):
+                        obs = wrapper.observation(obs)
         else:
             # Blind attribute copy (best effort)
             for attr, value in vars(state).items():

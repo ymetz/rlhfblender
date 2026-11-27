@@ -32,6 +32,12 @@ from rlhfblender.projections.generate_projections import process_env_name
 from rlhfblender.projections.inverse_state_projection_handler import InverseStateProjectionHandler
 from rlhfblender.projections.joint_projection_metadata import select_joint_projection_metadata
 from rlhfblender.projections.projection_handler import ProjectionHandler
+from rlhfblender.utils.benchmark_paths import (
+    get_benchmark_dir,
+    normalize_start_id,
+    resolve_artifact_path,
+    resolve_projection_cache_path,
+)
 from rlhfblender.utils.data_generation import encode_video
 from rlhfblender.utils.observations import numeric_observations
 
@@ -325,17 +331,15 @@ def _normalize_demo_obs_with_vecnormalize(
     return normalized_obs, message
 
 
-def _find_episode_directory(environment_id: str, experiment_id: int, checkpoint_step: int) -> Path | None:
-    processed_env = process_env_name(environment_id)
-    candidates = []
-    for env_component in {environment_id, processed_env, _sanitize_component(environment_id)}:
-        candidates.append(
-            Path("data")
-            / "episodes"
-            / env_component
-            / f"{env_component}_{experiment_id}_{checkpoint_step}"
+def _find_episode_directory(environment_id: str, experiment_id: int, checkpoint_step: int, start_id: int = 0) -> Path | None:
+    for env_component in {environment_id, process_env_name(environment_id), _sanitize_component(environment_id)}:
+        candidate = get_benchmark_dir(
+            category="episodes",
+            env_name=env_component,
+            benchmark_id=experiment_id,
+            checkpoint_step=checkpoint_step,
+            start_id=start_id,
         )
-    for candidate in candidates:
         if candidate.exists():
             return candidate
     return None
@@ -346,16 +350,21 @@ def _load_reference_projection_dataset(
     experiment_id: int,
     checkpoint_step: int,
     projection_method: str,
+    start_id: int = 0,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    projection_cache_path = (
-        Path("data")
-        / "saved_projections"
-        / f"{process_env_name(environment_id)}_{experiment_id}_{checkpoint_step}_{projection_method}.npz"
+    projection_cache_path = resolve_projection_cache_path(
+        Path("data") / "saved_projections",
+        environment_id,
+        experiment_id,
+        checkpoint_step,
+        projection_method,
+        start_id,
+        suffix=".npz",
     )
     if not projection_cache_path.exists():
         return None
 
-    episode_dir = _find_episode_directory(environment_id, experiment_id, checkpoint_step)
+    episode_dir = _find_episode_directory(environment_id, experiment_id, checkpoint_step, start_id=start_id)
     if episode_dir is None:
         return None
 
@@ -847,7 +856,7 @@ def _save_browser_mujoco_payload(
         raise ValueError("browser_mujoco_demo.obs must be a non-empty list")
 
     target_len = len(obs)
-    actions = _normalize_dash_sequence(browser_demo.get("actions"), [[0.0, 0.0, 0.0, 0.0]], target_len)
+    actions = _normalize_dash_sequence(browser_demo.get("actions"), [[0.0]], target_len)
     rewards = _normalize_dash_sequence(browser_demo.get("rewards"), [0.0], target_len)
     dones = _normalize_dash_sequence(browser_demo.get("dones"), [False], target_len)
     episode_steps = _normalize_dash_sequence(
@@ -899,7 +908,7 @@ def _save_browser_mujoco_payload(
         "total_reward": float(rewards_array.sum()),
         "episode_rewards": [float(rewards_array.sum())],
         "episode_lengths": [target_len],
-        "source": "browser_mujoco",
+        "source": str(browser_demo.get("source") or "browser_mujoco"),
         "rendered_frames_saved": False,
         "timestamps": timestamps,
         "browser_metadata": browser_demo.get("metadata", {}),
@@ -923,6 +932,15 @@ def _save_browser_mujoco_payload(
         projection_method_override=projection_method,
         projection_props_override=projection_props,
     )
+
+    text_trajectory = browser_demo.get("text_trajectory")
+    if isinstance(text_trajectory, dict):
+        text_json_path = demo_path.with_name(f"{demo_path.stem}_text.json")
+        with text_json_path.open("w", encoding="utf-8") as tf:
+            json.dump(text_trajectory, tf, indent=2, ensure_ascii=False)
+        artifacts["text_trajectory"] = text_trajectory
+        artifacts["text_trajectory_file"] = str(text_json_path)
+
     return int(demo_number), demo_path, artifacts
 
 
@@ -974,15 +992,17 @@ async def browser_demo_initial_state(request: Request):
         if benchmark_id is None:
             benchmark_id = experiment_id
         episode_num = _coerce_optional_int(params.get("episode_num"))
+        start_id = normalize_start_id(params.get("start_id", 0))
         step = _coerce_optional_int(params.get("step"))
         if benchmark_id is None or checkpoint is None or episode_num is None:
             raise HTTPException(status_code=400, detail="episode, benchmark, and checkpoint are required")
-        state_path = (
-            Path("data")
-            / "env_states"
-            / process_env_name(environment_id)
-            / f"{process_env_name(environment_id)}_{benchmark_id}_{checkpoint}"
-            / f"env_states_{episode_num}.npy"
+        state_path = resolve_artifact_path(
+            category="env_states",
+            env_name=environment_id,
+            benchmark_id=benchmark_id,
+            checkpoint_step=checkpoint,
+            episode_num=episode_num,
+            start_id=start_id,
         )
         if not state_path.is_file():
             raise HTTPException(status_code=404, detail="Initial trajectory state file not found")
@@ -1013,7 +1033,7 @@ async def browser_demo_initial_state(request: Request):
 
 @router.post("/save_browser_demo")
 async def save_browser_demo(request: Request):
-    """Save a complete browser-recorded MuJoCo trajectory without rendered frames."""
+    """Save a complete browser-recorded MuJoCo or Text RL trajectory without rendered MP4 frames."""
     params = await request.json()
     try:
         experiment_id = _coerce_optional_int(params.get("experiment_id"))
@@ -1022,6 +1042,7 @@ async def save_browser_demo(request: Request):
             if experiment_id is not None
             else None
         )
+        demo_payload = params.get("browser_mujoco_demo") or params.get("browser_text_demo")
         demo_number, saved_path, artifacts = _save_browser_mujoco_payload(
             session_id=params["session_id"],
             experiment_id=experiment_id,
@@ -1030,18 +1051,150 @@ async def save_browser_demo(request: Request):
             projection_method=params.get("projection_method"),
             projection_props=params.get("projection_props"),
             demo_number=_coerce_optional_int(params.get("demo_number")),
-            browser_demo=params.get("browser_mujoco_demo"),
+            browser_demo=demo_payload,
             exp=exp,
         )
         return {
             "success": True,
-            "message": f"Browser MuJoCo demo saved as {saved_path.name}",
+            "message": f"Browser demo saved as {saved_path.name}",
             "demo_number": demo_number,
             "file_path": str(saved_path),
             "artifacts": artifacts,
         }
     except (KeyError, TypeError, ValueError) as exc:
         return {"success": False, "message": f"Error: {exc!s}"}
+
+
+def _serialize_llm_state_for_json(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "task_idx": int(state["task_idx"]),
+        "stage_idx": int(state["stage_idx"]),
+        "chosen_actions": [int(a) for a in state["chosen_actions"]],
+        "emitted_chunks": state["emitted_chunks"],
+        "prefix_embedding": np.asarray(state["prefix_embedding"], dtype=float).tolist(),
+        "current_embedding": np.asarray(state["current_embedding"], dtype=float).tolist(),
+        "style_ema": np.asarray(state["style_ema"], dtype=float).tolist(),
+        "total_words": int(state["total_words"]),
+        "coherence": float(state["coherence"]),
+    }
+
+
+@router.post("/init_text_demo")
+async def init_text_demo(request: Request):
+    """Initialize an interactive browser text-trajectory correction or demonstration session."""
+    from rlhfblender.data_collection.llm_text_trajectory_env import (
+        ACTION_NAMES,
+        STRATEGY_DISPLAY_LABELS,
+        LLMChunkTrajectoryEnv,
+        _unwrap_saved_env_state,
+        build_state_step_snapshot,
+    )
+
+    params = await request.json()
+    environment_id = str(params.get("environment_id") or "llm-chunk-traj-v0")
+    benchmark_id = _coerce_optional_int(params.get("benchmark_id") or params.get("experiment_id"))
+    checkpoint = _coerce_optional_int(params.get("checkpoint"))
+    start_id = normalize_start_id(params.get("start_id", 0))
+    episode_num = _coerce_optional_int(params.get("episode_num"))
+    step = _coerce_optional_int(params.get("step"))
+
+    env = LLMChunkTrajectoryEnv(render_mode=None)
+    if "start_id" in params and params.get("start_id") is not None:
+        obs, _ = env.reset(options={"task_index": start_id})
+    else:
+        obs, _ = env.reset()
+
+    restored = False
+    if benchmark_id is not None and checkpoint is not None and episode_num is not None:
+        states_path = resolve_artifact_path(
+            category="env_states",
+            env_name=environment_id,
+            benchmark_id=benchmark_id,
+            checkpoint_step=checkpoint,
+            episode_num=episode_num,
+            start_id=start_id,
+        )
+        if states_path.is_file():
+            raw_states = np.load(states_path, allow_pickle=True)
+            valid_states = [_unwrap_saved_env_state(s) for s in raw_states]
+            valid_states = [
+                s for s in valid_states if isinstance(s, dict) and "task_idx" in s and "emitted_chunks" in s
+            ]
+            if valid_states:
+                first_task = int(valid_states[0]["task_idx"])
+                same_task = [s for s in valid_states if int(s.get("task_idx", -1)) == first_task]
+                if same_task:
+                    target_idx = max(0, min(step if step is not None else 0, len(same_task) - 1))
+                    chosen_st = same_task[target_idx]
+                    # If at terminal stage, step back one stage so user can author a corrective chunk
+                    total_stages = len(env._bank[first_task % len(env._bank)]["stages"])
+                    if int(chosen_st.get("stage_idx", 0)) >= total_stages and len(same_task) >= 2:
+                        chosen_st = same_task[-2]
+                    obs = env.set_state(chosen_st)
+                    restored = True
+
+    if not restored and isinstance(params.get("task_index"), int):
+        obs, _ = env.reset(options={"task_index": int(params["task_index"])})
+
+    cur_state = env.get_state()
+    snapshot = build_state_step_snapshot(cur_state, step_idx=int(cur_state["stage_idx"]), bank=env._bank)
+    return {
+        "success": True,
+        "environment_id": environment_id,
+        "obs": np.asarray(obs, dtype=float).tolist(),
+        "env_state": _serialize_llm_state_for_json(cur_state),
+        "snapshot": snapshot,
+        "available_actions": [
+            {"id": i, "name": ACTION_NAMES[i], "label": STRATEGY_DISPLAY_LABELS[i]}
+            for i in range(len(ACTION_NAMES))
+        ],
+        "all_tasks": [
+            {"task_idx": idx, "domain": t["domain"], "prompt": t["prompt"]}
+            for idx, t in enumerate(env._bank)
+        ],
+    }
+
+
+@router.post("/step_text_demo")
+async def step_text_demo(request: Request):
+    """Advance an interactive browser text-trajectory session by one strategy choice or custom chunk."""
+    from rlhfblender.data_collection.llm_text_trajectory_env import (
+        LLMChunkTrajectoryEnv,
+        build_state_step_snapshot,
+    )
+
+    params = await request.json()
+    raw_state = params.get("env_state")
+    if not isinstance(raw_state, dict):
+        raise HTTPException(status_code=400, detail="env_state dict is required")
+
+    action_idx = int(params.get("action", 0))
+    custom_text = params.get("custom_text")
+    custom_str = str(custom_text).strip() if isinstance(custom_text, str) and custom_text.strip() else None
+
+    env = LLMChunkTrajectoryEnv(render_mode=None)
+    env.reset(seed=0)
+    env.set_state(raw_state)
+    next_obs, reward, terminated, truncated, info = env.step_with_custom_text(action_idx, custom_text=custom_str)
+    next_state = env.get_state()
+    snapshot = build_state_step_snapshot(
+        next_state,
+        step_idx=int(next_state["stage_idx"]),
+        bank=env._bank,
+        step_reward=float(reward),
+    )
+    one_hot = [1.0 if i == action_idx else 0.0 for i in range(env.action_space.n)]
+    return {
+        "success": True,
+        "obs": np.asarray(next_obs, dtype=float).tolist(),
+        "action": action_idx,
+        "action_one_hot": one_hot,
+        "reward": float(reward),
+        "done": bool(terminated or truncated),
+        "info": info,
+        "env_state": _serialize_llm_state_for_json(next_state),
+        "snapshot": snapshot,
+    }
 
 
 async def create_expiring_turn_credential() -> dict[str, Any]:
@@ -1372,6 +1525,7 @@ async def gym_offer(request: Request):
         # Optional parameters for state loading
         coordinate = params.get("coordinate")  # [x, y] coordinate pair
         episode_num = params.get("episode_num")  # Episode number for saved state loading
+        start_id = normalize_start_id(params.get("start_id", 0))
         step = params.get("step")  # Step number for saved state loading
         checkpoint = params.get("checkpoint")
         projection_method = params.get("projection_method")
@@ -1443,9 +1597,16 @@ async def gym_offer(request: Request):
                 initial_state = None
         elif episode_num is not None and step is not None:
             try:
-                # Load env_state from saved episode data
-                # Construct the episode file path
-                episode_file_path = f"data/env_states/{environment_id}/{environment_id}_{experiment_id}_{checkpoint}/env_states_{episode_num}.npy"
+                episode_file_path = str(
+                    resolve_artifact_path(
+                        category="env_states",
+                        env_name=environment_id,
+                        benchmark_id=experiment_id,
+                        checkpoint_step=checkpoint,
+                        episode_num=episode_num,
+                        start_id=start_id,
+                    )
+                )
 
                 # Load the episode data
                 env_states = np.load(episode_file_path, allow_pickle=True)

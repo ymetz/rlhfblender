@@ -142,7 +142,7 @@ class DynamicRLHF:
         feedback_buffer_size: int = 750,
         n_feedback_per_iteration: Optional[int] = None,   # now optional, computed if None
         rl_steps_per_iteration: Optional[int] = None,     # now optional, computed after init_rl
-        reward_training_epochs: int = 10,
+        reward_training_epochs: int = 20,
         device: str = "cuda",
         num_ensemble_models: int = 4,
         initial_feedback_count: int = 500,
@@ -153,9 +153,10 @@ class DynamicRLHF:
         wandb_logger: Any = None,
         custom_sb3_logger: Any = None,
         reward_model_type: str = "unified",  # Options: "separate", "multi-head", "unified"
-        shared_layer_num: int = 5,
+        shared_layer_num: int = 3,
         head_layer_num: int = 1,
-        feedback_embedding_dim: int = 32,
+        hidden_dim: int = 64,
+        feedback_embedding_dim: int = 16,
         exp_manager: ExperimentManager = None,  # Add ExperimentManager
         pretrained_policy_path: Optional[str] = None,  # Path to pretrained policy
     ):
@@ -184,6 +185,7 @@ class DynamicRLHF:
         self.reward_model_type = reward_model_type
         self.shared_layer_num = shared_layer_num
         self.head_layer_num = head_layer_num
+        self.hidden_dim = hidden_dim
         self.feedback_embedding_dim = feedback_embedding_dim
         self.segment_len = 50  # Length of each trajectory segment
 
@@ -384,16 +386,16 @@ class DynamicRLHF:
             else:
                 model = SingleNetwork(
                     input_spaces=(observation_space, action_space),
-                    hidden_dim=256,
+                    hidden_dim=self.hidden_dim,
                     action_hidden_dim=32,
-                    layer_num=6,
+                    layer_num=self.shared_layer_num + self.head_layer_num,
                     output_dim=1,
                     loss_function=(
                         calculate_single_reward_loss
                         if feedback_type in ["evaluative", "descriptive", "supervised"]
                         else calculate_pairwise_loss
                     ),
-                    learning_rate=1e-5,
+                    learning_rate=3e-4,
                     ensemble_count=self.num_ensemble_models,
                 )
             reward_models[feedback_type] = model
@@ -423,11 +425,11 @@ class DynamicRLHF:
                 input_spaces=(observation_space, action_space),
                 shared_layer_num=self.shared_layer_num,
                 head_layer_num=self.head_layer_num,
-                hidden_dim=256,
+                hidden_dim=self.hidden_dim,
                 action_hidden_dim=32,
                 output_dim=1,
                 feedback_types=self.feedback_types,
-                learning_rate=1e-5,
+                learning_rate=3e-4,
                 ensemble_count=self.num_ensemble_models,
             )
 
@@ -446,7 +448,7 @@ class DynamicRLHF:
                 action_hidden_dim=16,
                 output_dim=1,
                 feedback_types=self.feedback_types,
-                learning_rate=1e-5,
+                learning_rate=3e-4,
                 cnn_channels=(16, 32, 32),
                 ensemble_count=self.num_ensemble_models,
                 feedback_embedding_dim=self.feedback_embedding_dim,
@@ -454,13 +456,14 @@ class DynamicRLHF:
         else:
             model = UnifiedNetwork(
                 input_spaces=(observation_space, action_space),
-                layer_num=6,
-                hidden_dim=256,
+                layer_num=self.shared_layer_num + self.head_layer_num,
+                hidden_dim=self.hidden_dim,
                 action_hidden_dim=32,
                 output_dim=1,
                 feedback_types=self.feedback_types,
-                learning_rate=1e-5,
+                learning_rate=1e-3,
                 ensemble_count=self.num_ensemble_models,
+                masksemble_scale=2.4 if self.hidden_dim <= 64 else 1.8,
                 feedback_embedding_dim=self.feedback_embedding_dim,
             )
 
@@ -664,7 +667,7 @@ class DynamicRLHF:
                 full_dataset = BufferDataset(buffer_data)
 
                 # Split dataset for validation
-                val_size = int(len(full_dataset) * 0.3)
+                val_size = max(1, int(len(full_dataset) * 0.2))
                 train_size = len(full_dataset) - val_size
 
                 if train_size <= 0 or val_size <= 0:
@@ -701,17 +704,18 @@ class DynamicRLHF:
                 # Configure callbacks and trainer
                 callbacks = [
                     L2RegulationCallback(initial_l2=0.01),
-                    pytorch_lightning.callbacks.EarlyStopping(monitor="val_loss", patience=3, mode="min"),
+                    pytorch_lightning.callbacks.EarlyStopping(monitor="val_loss", patience=4, mode="min"),
                 ]
 
+                accum_batches = max(1, min(16, max(1, len(train_loader)) // 8))
                 trainer = Trainer(
                     max_epochs=max_epochs,
                     accelerator="auto",
                     devices="auto",
                     enable_progress_bar=False,
-                    accumulate_grad_batches=32,
+                    accumulate_grad_batches=accum_batches,
                     callbacks=callbacks,
-                    logger=self.wandb_logger or None,
+                    logger=self.wandb_logger or False,
                     check_val_every_n_epoch=1,
                     enable_model_summary=False,
                     enable_checkpointing=False,
@@ -726,6 +730,10 @@ class DynamicRLHF:
                 )
                 self.reward_models[feedback_type].to(self.device)
                 self.reward_models[feedback_type].eval()
+
+                self.reward_mean = None
+                self.squared_distance_from_mean = None
+                self.reward_counters = None
 
                 # Extract final metrics
                 final_metrics = trainer.callback_metrics
@@ -755,7 +763,7 @@ class DynamicRLHF:
             dataloaders = create_dataloaders_by_type(
                 self.feedback_buffers,
                 batch_size=self.num_ensemble_models,
-                val_split=0.368,
+                val_split=0.2,
             )
 
             # Skip training if no dataloaders
@@ -785,20 +793,21 @@ class DynamicRLHF:
             # Configure callbacks
             callbacks = [
                 L2RegulationCallback(initial_l2=0.01),
-                pytorch_lightning.callbacks.EarlyStopping(monitor="val_loss", patience=3, mode="min"),
+                pytorch_lightning.callbacks.EarlyStopping(monitor="val_loss", patience=4, mode="min"),
             ]
 
             # Train for each feedback type separately (but using the shared model)
             for feedback_type, (train_loader, val_loader) in dataloaders.items():
                 print(f"Training multi-head model for {feedback_type}")
 
+                accum_batches = max(1, min(16, max(1, len(train_loader)) // 8))
                 # Configure trainer
                 trainer = Trainer(
                     max_epochs=max_epochs,
                     accelerator="auto",
                     devices="auto",
                     enable_progress_bar=False,
-                    accumulate_grad_batches=32,
+                    accumulate_grad_batches=accum_batches,
                     callbacks=callbacks,
                     logger=self.wandb_logger or False,
                     check_val_every_n_epoch=1,
@@ -815,6 +824,10 @@ class DynamicRLHF:
                 )
                 model.to(self.device)
                 model.eval()
+
+                self.reward_mean = None
+                self.squared_distance_from_mean = None
+                self.reward_counters = None
 
                 # Extract final metrics
                 final_metrics = trainer.callback_metrics
@@ -842,38 +855,25 @@ class DynamicRLHF:
             train_dataloader, val_dataloader = create_unified_dataloaders(
                 self.feedback_buffers,
                 batch_size=1,
-                val_split=0.368,
+                val_split=0.2,
             )
-
-            # Wrap validation DataLoader with ensemble dataset for proper masksemble batching
-            """val_dataset = val_dataloader.dataset
-            ensemble_val_dataset = EnsembleValidationDataset(val_dataset, self.num_ensemble_models)
-            
-            # Calculate appropriate batch size for validation
-            max_val_batch_size = min(64, len(ensemble_val_dataset))
-            val_batch_size = (max_val_batch_size // self.num_ensemble_models) * self.num_ensemble_models
-            val_batch_size = max(val_batch_size, self.num_ensemble_models)
-            
-            val_dataloader = DataLoader(
-                ensemble_val_dataset,
-                batch_size=val_batch_size,
-                shuffle=False,
-                pin_memory=True,
-                drop_last=False,
-            )"""
 
             # Configure callbacks
             callbacks = [
                 L2RegulationCallback(initial_l2=0.01),
-                pytorch_lightning.callbacks.EarlyStopping(monitor="val_loss", patience=3, mode="min"),
+                pytorch_lightning.callbacks.EarlyStopping(monitor="val_loss", patience=4, mode="min"),
             ]
+
+            # Scale gradient accumulation to dataset size so small human feedback sets still get ~8-12 updates/epoch
+            n_train = max(1, len(train_dataloader.dataset))
+            accum_batches = max(1, min(16, n_train // 8))
 
             trainer = Trainer(
                 max_epochs=max_epochs,
                 accelerator="auto",
                 devices="auto",
                 enable_progress_bar=False,
-                accumulate_grad_batches=32,
+                accumulate_grad_batches=accum_batches,
                 callbacks=callbacks,
                 logger=self.wandb_logger or False,
                 check_val_every_n_epoch=1,
@@ -890,6 +890,11 @@ class DynamicRLHF:
             )
             model.to(self.device)
             model.eval()
+
+            # Reset running Welford reward standardization stats so they reflect the updated reward model
+            self.reward_mean = None
+            self.squared_distance_from_mean = None
+            self.reward_counters = None
 
             # Extract final metrics for each feedback type
             final_metrics = trainer.callback_metrics
@@ -1570,6 +1575,7 @@ class DynamicRLHF:
             "reward_model_type": self.reward_model_type,
             "shared_layer_num": self.shared_layer_num,
             "head_layer_num": self.head_layer_num,
+            "hidden_dim": self.hidden_dim,
             "feedback_embedding_dim": self.feedback_embedding_dim,
             "action_one_hot": self.action_one_hot,
             "one_hot_dim": getattr(self, "one_hot_dim", None),
@@ -1636,6 +1642,7 @@ class DynamicRLHF:
             reward_model_type=state_data["reward_model_type"],
             shared_layer_num=state_data["shared_layer_num"],
             head_layer_num=state_data["head_layer_num"],
+            hidden_dim=state_data.get("hidden_dim", 64),
             feedback_embedding_dim=state_data["feedback_embedding_dim"],
             exp_manager=exp_manager,
         )

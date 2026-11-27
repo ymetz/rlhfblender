@@ -125,8 +125,25 @@ class StableBaselines3Agent(TrainedAgent):
             self.deterministic = kwargs["deterministic"]
         else:
             self.deterministic = False
+        self._sde_step_count = 0
+
+    def _maybe_reset_sde_noise(self, observation, force: bool = False) -> None:
+        if self.deterministic or not getattr(self.model, "use_sde", False):
+            return
+        policy = getattr(self.model, "policy", None)
+        if policy is None or not hasattr(policy, "reset_noise"):
+            return
+        sde_freq = int(getattr(self.model, "sde_sample_freq", 4) or 4)
+        if sde_freq <= 0:
+            sde_freq = 4
+        if force or self._sde_step_count % sde_freq == 0:
+            obs_arr = np.asarray(observation)
+            n_envs = int(obs_arr.shape[0]) if obs_arr.ndim >= 2 else 1
+            policy.reset_noise(max(1, n_envs))
+        self._sde_step_count += 1
 
     def act(self, observation) -> np.ndarray:
+        self._maybe_reset_sde_noise(observation, force=False)
         act, state = self.model.predict(observation, state=self.agent_state, deterministic=self.deterministic)
         # Do the state handling internally if necessary
         if state is not None:
@@ -134,7 +151,12 @@ class StableBaselines3Agent(TrainedAgent):
         return act
 
     def reset(self):
-        pass
+        self.agent_state = None
+        self._sde_step_count = 0
+        if not self.deterministic and getattr(self.model, "use_sde", False):
+            policy = getattr(self.model, "policy", None)
+            if policy is not None and hasattr(policy, "reset_noise"):
+                policy.reset_noise(1)
 
     def additional_outputs(self, observation, action, output_list=None) -> dict | None:
         """

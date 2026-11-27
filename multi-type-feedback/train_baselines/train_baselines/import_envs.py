@@ -45,6 +45,16 @@ try:
 except ImportError:
     pass
 
+try:
+    import rlhfblender.data_collection.llm_text_trajectory_env  # noqa: F401
+except ImportError:
+    pass
+
+try:
+    import rlhfblender.data_collection.highway_traffic_env  # noqa: F401
+except ImportError:
+    pass
+
 
 # Register no vel envs
 def create_no_vel_env(env_id: str) -> Callable[[Optional[str]], gym.Env]:

@@ -1,7 +1,30 @@
+import re
 import numpy as np
 
 # for eval() we might have to import numpy, add ignore for linting
 from pydantic import BaseModel, field_validator
+
+
+def _sanitize_for_pydantic(value):
+    """Recursively convert NumPy scalars/arrays from `eval()` into pure Python types."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return [_sanitize_for_pydantic(v) for v in value.tolist()]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            sk = _sanitize_for_pydantic(k)
+            sv = _sanitize_for_pydantic(v)
+            if sk == "label" and isinstance(sv, str) and "np." in sv:
+                sv = re.sub(r"np\.(?:int|float|uint)\d*\(([^)]+)\)", r"\1", sv)
+            out[sk] = sv
+        return out
+    if isinstance(value, list):
+        return [_sanitize_for_pydantic(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_for_pydantic(v) for v in value)
+    return value
 
 """
     Main Data Models
@@ -76,8 +99,8 @@ class Experiment(BaseModel):
     )
     def process_(cls, in_value):
         if isinstance(in_value, list | dict):
-            return in_value
-        return eval(in_value, {"np": np})
+            return _sanitize_for_pydantic(in_value)
+        return _sanitize_for_pydantic(eval(in_value, {"np": np}))
 
 
 class Environment(BaseModel):
@@ -102,10 +125,10 @@ class Environment(BaseModel):
     )
     def process_(cls, in_value):
         if isinstance(in_value, list | dict):
-            return in_value
+            return _sanitize_for_pydantic(in_value)
         if in_value == "":
             return ""
-        return eval(in_value, {"np": np})
+        return _sanitize_for_pydantic(eval(in_value, {"np": np}))
 
 
 class Dataset(BaseModel):
@@ -180,12 +203,14 @@ class AggregatedRecordedEpisodes(BaseModel):
 
 class EpisodeID(BaseModel):
     """
-    Right now we generate a few rollouts with a specific configuration and save
-    the associated data in data/<data_name>/<configuration>/<episode_num>.
+    Identifies one rollout in the benchmark hierarchy:
+    Experiment (benchmark_id) -> Checkpoint (checkpoint_step) -> Starting Position (start_id) -> Rollout (episode_num).
     """
 
     env_name: str = ""  # e.g.: BreakoutNoFrameskip-v4
     benchmark_type: str = ""  # e.g.: trained
     benchmark_id: int = -1  # e.g.: 1
     checkpoint_step: int = -1  # e.g.: 1000000
-    episode_num: int = -1
+    start_id: int = 0  # e.g.: 0..K-1 starting state / prompt index
+    episode_num: int = -1  # e.g.: 0..L-1 rollout index within starting position
+    start_label: str = ""  # optional human-readable label for starting position/prompt

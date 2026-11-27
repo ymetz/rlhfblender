@@ -22,7 +22,7 @@ Pendulum-v1:
   learning_rate: !!float 1e-3
 
 
-LunarLanderContinuous-v2:
+LunarLanderContinuous-v2: &lunarlander-sac-defaults
   n_timesteps: !!float 5e5
   policy: 'MlpPolicy'
   batch_size: 256
@@ -35,6 +35,23 @@ LunarLanderContinuous-v2:
   gradient_steps: 1
   learning_starts: 10000
   policy_kwargs: "dict(net_arch=[400, 300])"
+
+LunarLanderContinuous-v3:
+  <<: *lunarlander-sac-defaults
+
+highway-intersection-v1:
+  n_timesteps: !!float 2e5
+  policy: 'MlpPolicy'
+  batch_size: 256
+  learning_rate: !!float 3e-4
+  buffer_size: 200000
+  ent_coef: 'auto'
+  gamma: 0.95
+  tau: 0.02
+  train_freq: 4
+  gradient_steps: 4
+  learning_starts: 1000
+  policy_kwargs: "dict(net_arch=[256, 256])"
 
 
 # Tuned
@@ -292,3 +309,16 @@ metaworld-button-press-v3:
 
 metaworld-pick-place-v3:
     <<: *metaworld-defaults
+
+dash-driving-v0:
+    normalize: True
+    policy: 'MlpPolicy'
+    policy_kwargs: "dict(net_arch=[256, 256])"
+    gamma: 0.99
+    learning_rate: !!float 3e-4
+    batch_size: 64
+    learning_starts: 256
+    ent_coef: 'auto'
+    use_sde: True
+    sde_sample_freq: 4
+    n_timesteps: !!float 2.5e4

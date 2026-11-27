@@ -17,6 +17,21 @@ from stable_baselines3.common.vec_env import (
 from train_baselines.utils import get_wrapper_class
 
 from rlhfblender.data_models.global_models import Environment
+from rlhfblender.utils.obs_normalization import maybe_wrap_observation_normalization
+
+
+def _register_builtin_custom_envs() -> None:
+    """Ensure built-in custom RLHF-Blender environments are registered in Gymnasium."""
+    for mod_name in (
+        "rlhfblender.data_collection.dash_driving_gym_env",
+        "rlhfblender.data_collection.llm_text_trajectory_env",
+        "rlhfblender.data_collection.highway_traffic_env",
+    ):
+        try:
+            importlib.import_module(mod_name)
+        except ImportError:
+            pass
+
 
 
 def numpy_to_python(obj):
@@ -120,11 +135,18 @@ def get_environment(
         importlib.import_module(env_module)
 
     env_wrapper = get_wrapper_class(environment_config)
+    raw_env_kwargs = environment_config.get("env_kwargs", None)
 
-    # Create a wrapper function that applies both the original wrapper and SaveResetEnvWrapper
+    # Create a wrapper function that applies custom env_wrapper, DB-configured observation
+    # normalization, and SaveResetEnvWrapper.
     def combined_wrapper(env):
         if env_wrapper is not None:
             env = env_wrapper(env)
+        env = maybe_wrap_observation_normalization(
+            env,
+            environment_config=environment_config,
+            env_kwargs=raw_env_kwargs,
+        )
         # Always wrap with SaveResetEnvWrapper for env_state functionality
         env = SaveResetEnvWrapper(env)
         return env
@@ -132,14 +154,12 @@ def get_environment(
     vec_env_cls = DummyVecEnv
 
     print(f"Creating environment {env_name} with config: {environment_config}")
-    env_kwargs = environment_config.get("env_kwargs", None)
-    # add render_mode = 'rgb_array' to env_kwargs
-    if env_kwargs is None:
-        env_kwargs = {"render_mode": "rgb_array"}
-    else:
-        env_kwargs["render_mode"] = "rgb_array"
+    env_kwargs = dict(raw_env_kwargs) if isinstance(raw_env_kwargs, dict) else {}
+    env_kwargs.pop("observation_normalization", None)
+    env_kwargs["render_mode"] = "rgb_array"
 
-    if gym_entry_point:
+    _register_builtin_custom_envs()
+    if gym_entry_point and env_name not in gym.envs.registry:
         # Register the environment with the given entry point to gym for the current session
         gym.register(id=env_name, entry_point=gym_entry_point)
 
@@ -247,7 +267,8 @@ def initial_space_info(space: gym.spaces.Space, save_low_high=False, action_name
     :param space:
     :return:
     """
-    shape = (space.n,) if isinstance(space, gym.spaces.Discrete) else space.shape
+    raw_shape = (int(space.n),) if isinstance(space, gym.spaces.Discrete) else space.shape
+    shape = tuple(int(dim) for dim in raw_shape) if raw_shape is not None else None
 
     tag_dict = {}
     if shape is not None:
@@ -298,9 +319,14 @@ def initial_registration(
     if is_metaworld:
         env = get_metaworld_env(environment_id).envs[0]
     else:
-        if entry_point:
+        _register_builtin_custom_envs()
+        if entry_point and env_id not in gym.envs.registry:
             gym.register(id=env_id, entry_point=entry_point)
-        env = gym.make(env_id, render_mode="rgb_array", **gym_env_kwargs)
+        clean_kwargs = dict(gym_env_kwargs or {})
+        obs_norm_cfg = clean_kwargs.pop("observation_normalization", None)
+        env = gym.make(env_id, render_mode="rgb_array", **clean_kwargs)
+        if isinstance(obs_norm_cfg, dict):
+            env = maybe_wrap_observation_normalization(env, env_kwargs={"observation_normalization": obs_norm_cfg})
 
     return Environment(
         env_name=env_id,

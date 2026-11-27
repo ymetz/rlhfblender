@@ -35,6 +35,8 @@ class EpisodeRecorder:
         render: bool = True,
         reset_to_initial_state: bool = True,
         persistent_initial_state_path: str | None = None,
+        initial_seed: int | None = None,
+        reset_options: dict[str, Any] | None = None,
         additional_out_attributes: dict[str, Any] | None = None,
         callback: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     ):
@@ -48,6 +50,8 @@ class EpisodeRecorder:
         self.render = render
         self.reset_to_initial_state = reset_to_initial_state
         self.persistent_initial_state_path = persistent_initial_state_path
+        self.initial_seed = initial_seed
+        self.reset_options = dict(reset_options) if reset_options else None
         self.additional_out_attributes = additional_out_attributes
         self.callback = callback
 
@@ -79,6 +83,12 @@ class EpisodeRecorder:
         self.reset_obs = None
         self.reset_info = None
         self.skip_next_step = False
+        # Freeze VecNormalize running stats during evaluation rollouts so shared initial states
+        # normalize identically across all rollouts and checkpoints.
+        if hasattr(self.env, "training") and hasattr(self.env, "normalize_obs"):
+            self.env.training = False
+        if hasattr(self.env, "norm_reward"):
+            self.env.norm_reward = False
 
     def check_monitor_wrapped(self):
         # Avoid circular import
@@ -99,20 +109,40 @@ class EpisodeRecorder:
             additional_outputs = self.collect_agent_outputs(actions)
             self.handle_resets()
             self.update_buffers(actions, additional_outputs)
-            self.process_steps()
             self.handle_rendering()
+            self.process_steps()
             self.environment_step(actions)
 
         self.finalize_buffers()
         self.save_episodes()
 
+    def _maybe_normalize_vec_obs(self, raw_obs: np.ndarray, env_idx: int = 0) -> np.ndarray:
+        """Apply outer VecNormalize observation scaling when restoring state on inner sub-envs."""
+        arr = np.asarray(raw_obs, dtype=np.float32)
+        if hasattr(self.env, "normalize_obs") and callable(self.env.normalize_obs):
+            normed = self.env.normalize_obs(np.expand_dims(arr, axis=0))[0]
+            if hasattr(self.env, "old_obs") and isinstance(self.env.old_obs, np.ndarray) and env_idx < len(self.env.old_obs):
+                self.env.old_obs[env_idx] = normed
+            return normed
+        return arr
+
     def initialize_environment(self):
-        seed = random.randint(0, 2000)
+        seed = int(self.initial_seed) if self.initial_seed is not None else random.randint(0, 2000)
+        if hasattr(self.agent, "reset"):
+            self.agent.reset()
+        self.initial_info = {}
         if not isinstance(self.env, VecEnv):
-            self.observations, _ = self.env.reset(seed=seed)
+            reset_kwargs: dict[str, Any] = {"seed": seed}
+            if self.reset_options:
+                reset_kwargs["options"] = dict(self.reset_options)
+            try:
+                self.observations, reset_info = self.env.reset(**reset_kwargs)
+            except TypeError:
+                self.observations, reset_info = self.env.reset(seed=seed)
+            self.initial_info = dict(reset_info) if isinstance(reset_info, dict) else {}
             self.rewards = 0
             self.dones = False
-            self.infos = {}
+            self.infos = dict(self.initial_info)
             if isinstance(self.env.observation_space, gym.spaces.Dict) and "mission" in self.observations.keys():
                 self.infos["mission"] = self.observations["mission"]
                 self.infos["seed"] = seed
@@ -121,11 +151,49 @@ class EpisodeRecorder:
             self.dones = np.expand_dims(self.dones, axis=0)
             self.infos = [self.infos]
         else:
-            self.env.seed(seed=seed)
-            self.observations = self.env.reset()
+            from gymnasium.utils import seeding as gym_seeding
+
+            if hasattr(self.env, "envs") and self.env.envs:
+                # Pre-seed unwrapped RNGs (important for MetaWorld RandomTaskSelectWrapper) and pass options if given
+                raw_sub_obs = []
+                sub_infos = []
+                for idx, sub_env in enumerate(self.env.envs):
+                    sub_seed = seed + idx
+                    try:
+                        sub_env.unwrapped._np_random, _ = gym_seeding.np_random(sub_seed)
+                    except Exception:
+                        pass
+                    reset_kwargs = {"seed": sub_seed}
+                    if self.reset_options:
+                        reset_kwargs["options"] = dict(self.reset_options)
+                    try:
+                        res = sub_env.reset(**reset_kwargs)
+                    except TypeError:
+                        try:
+                            res = sub_env.reset(seed=sub_seed)
+                        except TypeError:
+                            res = sub_env.reset()
+                    if isinstance(res, tuple):
+                        obs_i, info_i = res[0], (res[1] if len(res) > 1 and isinstance(res[1], dict) else {})
+                    else:
+                        obs_i, info_i = res, {}
+                    raw_sub_obs.append(obs_i)
+                    sub_infos.append(info_i)
+                self.initial_info = dict(sub_infos[0]) if sub_infos else {}
+                stacked = np.stack([np.asarray(o) for o in raw_sub_obs], axis=0)
+                if hasattr(self.env, "normalize_obs") and callable(self.env.normalize_obs):
+                    self.observations = self.env.normalize_obs(stacked)
+                    if hasattr(self.env, "old_obs"):
+                        self.env.old_obs = self.observations.copy()
+                else:
+                    self.observations = stacked
+                self.infos = [dict(inf) for inf in sub_infos]
+            else:
+                self.env.seed(seed=seed)
+                self.observations = self.env.reset()
+                self.infos = [{} for _ in range(self.n_envs)]
             self.rewards = np.zeros(self.n_envs)
             self.dones = np.zeros(self.n_envs, dtype=bool)
-            self.infos = [{} for _ in range(self.n_envs)]
             if isinstance(self.env.observation_space, gym.spaces.Dict) and "mission" in self.observations[0].keys():
                 for i in range(self.n_envs):
                     self.infos[i]["mission"] = self.observations[i]["mission"]
@@ -138,23 +206,44 @@ class EpisodeRecorder:
                 # Load state into environment
                 if isinstance(self.env, VecEnv) and hasattr(self.env, "envs"):
                     for i, env in enumerate(self.env.envs):
-                        if i < len(self.initial_states):
-                            obs = env.load_state(self.initial_states[i])
-                            if obs is not None:
-                                self.observations[i] = obs
+                        if isinstance(self.initial_states, list) and i < len(self.initial_states):
+                            target_state = self.initial_states[i]
+                        else:
+                            target_state = self.initial_states
+                        obs = env.load_state(target_state)
+                        if obs is not None:
+                            self.observations[i] = self._maybe_normalize_vec_obs(obs, env_idx=i)
+                        if isinstance(target_state, dict) and isinstance(target_state.get("initial_info"), dict):
+                            self.initial_info = dict(target_state["initial_info"])
+                            self.infos[i].update(self.initial_info)
                 else:
-                    obs = self.env.load_state(self.initial_states)
+                    target_state = self.initial_states[0] if isinstance(self.initial_states, list) else self.initial_states
+                    obs = self.env.load_state(target_state)
                     if obs is not None:
                         self.observations[0] = obs
+                    if isinstance(target_state, dict) and isinstance(target_state.get("initial_info"), dict):
+                        self.initial_info = dict(target_state["initial_info"])
+                        self.infos[0].update(self.initial_info)
             else:
-                # Generate and save new initial state
+                # Generate and save new initial state (pass observation=None when VecNormalized so load_state recomputes raw obs)
+                is_vec_normalized = hasattr(self.env, "normalize_obs") and callable(self.env.normalize_obs)
                 if isinstance(self.env, VecEnv) and hasattr(self.env, "envs"):
                     self.initial_states = []
                     for i, env in enumerate(self.env.envs):
-                        obs_for_env = self.observations[i] if i < len(self.observations) else self.observations[0]
-                        self.initial_states.append(env.save_state(obs_for_env))
+                        obs_for_env = (
+                            None
+                            if is_vec_normalized
+                            else (self.observations[i] if i < len(self.observations) else self.observations[0])
+                        )
+                        st = env.save_state(obs_for_env)
+                        if isinstance(st, dict) and self.initial_info:
+                            st["initial_info"] = dict(self.initial_info)
+                        self.initial_states.append(st)
                 else:
-                    self.initial_states = self.env.save_state(self.observations[0])
+                    st = self.env.save_state(self.observations[0])
+                    if isinstance(st, dict) and self.initial_info:
+                        st["initial_info"] = dict(self.initial_info)
+                    self.initial_states = st
 
                 # Save for future checkpoints
                 if self.persistent_initial_state_path:
@@ -241,9 +330,13 @@ class EpisodeRecorder:
 
                 if self.dones[i]:
                     self.handle_episode_end(i)
-                    self.reset_environment(i)
-                    if not isinstance(self.env, VecEnv):
-                        self.skip_next_step = True
+                    if self.episode_counts[i] < self.episode_count_targets[i]:
+                        self.reset_environment(i)
+                        if self.n_envs == 1 or not isinstance(self.env, VecEnv):
+                            self.skip_next_step = True
+                    else:
+                        if self.n_envs == 1 or not isinstance(self.env, VecEnv):
+                            self.skip_next_step = True
 
     def truncate_episode_if_needed(self, i: int):
         if self.max_steps is None:
@@ -299,27 +392,38 @@ class EpisodeRecorder:
         self.current_lengths[i] = 0
         if self.states is not None:
             self.states[i] *= 0
+        if hasattr(self.agent, "reset"):
+            self.agent.reset()
 
     def reset_environment(self, i):
         if isinstance(self.env, VecEnv) and hasattr(self.env, "envs"):
             # Always hard-reset the concrete sub-env when an episode ends.
             # This clears wrapper-internal counters (e.g. TimeLimit elapsed steps)
             # before optionally restoring a persistent initial state.
-            reset_result = self.env.envs[i].reset()
+            reset_kwargs = {"options": dict(self.reset_options)} if self.reset_options else {}
+            try:
+                reset_result = self.env.envs[i].reset(**reset_kwargs)
+            except TypeError:
+                reset_result = self.env.envs[i].reset()
             if isinstance(reset_result, tuple):
                 reset_obs = reset_result[0]
             else:
                 reset_obs = reset_result
             if reset_obs is not None:
-                self.observations[i] = reset_obs
+                self.observations[i] = self._maybe_normalize_vec_obs(reset_obs, env_idx=i)
 
         if self.reset_to_initial_state:
             if isinstance(self.env, VecEnv) and hasattr(self.env, "envs"):
                 # Use load_state method to reset to initial state for VecEnv
                 if hasattr(self.env.envs[i], "load_state"):
-                    obs = self.env.envs[i].load_state(self.initial_states[i])
+                    target_state = (
+                        self.initial_states[i]
+                        if isinstance(self.initial_states, list) and i < len(self.initial_states)
+                        else self.initial_states
+                    )
+                    obs = self.env.envs[i].load_state(target_state)
                     if obs is not None:
-                        self.observations[i] = obs
+                        self.observations[i] = self._maybe_normalize_vec_obs(obs, env_idx=i)
                     else:
                         self.observations[i] = self.reset_obs[i]
                 else:
@@ -327,7 +431,8 @@ class EpisodeRecorder:
             else:
                 # Use load_state method to reset to initial state for single environment
                 if hasattr(self.env, "load_state"):
-                    obs = self.env.load_state(self.initial_states)
+                    target_state = self.initial_states[0] if isinstance(self.initial_states, list) else self.initial_states
+                    obs = self.env.load_state(target_state)
                     if obs is not None:
                         self.observations[0] = obs
                     else:
@@ -385,6 +490,12 @@ class EpisodeRecorder:
                 self.infos[0]["seed"] = self.reset_info["seed"]
                 self.reset_info = None
         else:
+            if self.skip_next_step:
+                self.skip_next_step = False
+                self.rewards = np.zeros(self.n_envs)
+                self.dones = np.zeros(self.n_envs, dtype=bool)
+                self.infos = [dict(self.initial_info) for _ in range(self.n_envs)]
+                return
             self.observations, self.rewards, self.dones, self.infos = self.env.step(actions)
 
     def finalize_buffers(self):

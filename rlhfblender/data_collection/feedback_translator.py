@@ -35,6 +35,7 @@ class FeedbackTranslator:
         self.logger = logger
         self.feedback_id = 0
         self.feedback_buffer: list[StandardizedFeedback] = []
+        self.last_processed_by_session: dict[str, list[StandardizedFeedback]] = {}
 
     def set_translator(self, experiment: Experiment, env: Environment, logger: Logger) -> str:
         """Sets the experiment and environment for the translator"""
@@ -65,6 +66,7 @@ class FeedbackTranslator:
                 "benchmark_type": reference.get("benchmark_type", ""),
                 "benchmark_id": reference.get("benchmark_id", -1),
                 "checkpoint_step": reference.get("checkpoint_step", -1),
+                "start_id": reference.get("start_id", 0),
                 "episode_num": reference.get("episode_num", -1),
             }
         else:
@@ -74,6 +76,7 @@ class FeedbackTranslator:
                 "benchmark_type": "",
                 "benchmark_id": -1,
                 "checkpoint_step": -1,
+                "start_id": 0,
                 "episode_num": -1,
             }
 
@@ -215,6 +218,16 @@ class FeedbackTranslator:
         if self.logger:
             for feedback in processed_feedback:
                 self.logger.log(feedback)
+
+        # Cache non-empty processed feedback by session_id so repeated submit_session calls
+        # (e.g. without and then with saveDynamicRLHFFormat=true) do not lose feedback.
+        if processed_feedback:
+            by_session: dict[str, list[StandardizedFeedback]] = {}
+            for fb in processed_feedback:
+                if fb.session_id:
+                    by_session.setdefault(fb.session_id, []).append(fb)
+            for sid, items in by_session.items():
+                self.last_processed_by_session[sid] = items
 
         # Clear buffer and return processed feedback
         self.feedback_buffer = []

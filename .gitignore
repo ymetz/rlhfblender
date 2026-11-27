@@ -126,12 +126,24 @@ dmypy.json
 # Ingnore Cache folders from Git
 data
 logs
+sessions/
+dynamic_rlhf_models/
+lightning_logs/
+node_modules/
+demos.zip
+logs.zip
+test_api.db
 
 # Google Auth File
 rlhfblender/rlhf-blender-logging-714e89599cb1.json
+google-ouath-client.json
+google-oauth-client.json
+google-service-account.json
+token.json
 
 # Checkpoints
 multi-type-feedback/reward_models/checkpoints
+multi-type-feedback/train_baselines/dynamic_rlhf_agents
 multi-type-feedback/feedback
 remote_data
 multi-type-feedback/gt_agents

@@ -31,6 +31,11 @@ from rlhfblender.data_models.global_models import (
     Experiment,
 )
 from rlhfblender.utils import convert_to_serializable, process_env_name
+from rlhfblender.utils.benchmark_paths import (
+    load_start_states_metadata,
+    normalize_start_id,
+    resolve_artifact_path,
+)
 
 database = Database(os.environ.get("RLHFBLENDER_DB_HOST", "sqlite:///rlhfblender.db"))
 
@@ -159,25 +164,48 @@ class FeedbackModel(BenchmarkModel):
     feedback_time: float = -1.0
 
 
+@router.get("/get_start_states", response_model=dict[str, Any], tags=["DATA"])
+async def get_start_states(
+    benchmark_id: int,
+    checkpoint_step: int | None = None,
+):
+    """Return available starting positions / prompts and their labels for an experiment."""
+    try:
+        db_exp = await db_handler.get_single_entry(database, Experiment, key=benchmark_id)
+    except TypeError:
+        db_exp = None
+    if db_exp is None:
+        raise HTTPException(status_code=404, detail=f"Experiment {benchmark_id} not found")
+    start_states = load_start_states_metadata(
+        env_name=db_exp.env_id,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+    )
+    return {
+        "benchmark_id": benchmark_id,
+        "env_name": db_exp.env_id,
+        "start_states": start_states,
+    }
+
+
 @router.get("/get_rewards", response_model=list, tags=["DATA"])
 async def get_rewards(
     env_name: str,
     benchmark_id: int,
     checkpoint_step: int,
     episode_num: int,
+    start_id: int = 0,
 ):
-    """Return step rewards a list for the selected episode"""
-    # Replace with your rewards file path
-    rewards = np.load(
-        os.path.join(
-            "data",
-            "rewards",
-            process_env_name(env_name),
-            f"{process_env_name(env_name)}_{benchmark_id}_{checkpoint_step}",
-            f"rewards_{episode_num}.npy",
-        ),
+    """Return step rewards as a list for the selected episode"""
+    rewards_path = resolve_artifact_path(
+        category="rewards",
+        env_name=env_name,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
     )
-
+    rewards = np.load(rewards_path)
     return rewards.tolist()
 
 
@@ -187,22 +215,25 @@ async def get_uncertainty(
     benchmark_id: int,
     checkpoint_step: int,
     episode_num: int,
+    start_id: int = 0,
 ):
-    """Return step rewards a list for the selected episode"""
-    uncertainty_path = os.path.join(
-        "data",
-        "uncertainty",
-        process_env_name(env_name),
-        f"{process_env_name(env_name)}_{benchmark_id}_{checkpoint_step}",
-        f"uncertainty_{episode_num}.npy",
+    """Return step uncertainty as a list for the selected episode"""
+    uncertainty_path = resolve_artifact_path(
+        category="uncertainty",
+        env_name=env_name,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
     )
 
-    if not os.path.exists(uncertainty_path):
+    if not uncertainty_path.exists():
         logger.warning(
-            "Uncertainty file missing for env=%s benchmark=%s checkpoint=%s episode=%s (%s)",
+            "Uncertainty file missing for env=%s benchmark=%s checkpoint=%s start=%s episode=%s (%s)",
             env_name,
             benchmark_id,
             checkpoint_step,
+            start_id,
             episode_num,
             uncertainty_path,
         )
@@ -219,18 +250,17 @@ async def get_video(
     benchmark_id: int,
     checkpoint_step: int,
     episode_num: int,
+    start_id: int = 0,
 ):
-    # Replace with your video file path
-    return FileResponse(
-        os.path.join(
-            "data",
-            "renders",
-            process_env_name(env_name),
-            f"{process_env_name(env_name)}_{benchmark_id}_{checkpoint_step}",
-            f"{episode_num}.mp4",
-        ),
-        media_type="video/mp4",
+    video_path = resolve_artifact_path(
+        category="renders",
+        env_name=env_name,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
     )
+    return FileResponse(str(video_path), media_type="video/mp4")
 
 
 @router.get("/get_mujoco_model_manifest", response_model=dict[str, Any], tags=["DATA"])
@@ -272,22 +302,20 @@ async def get_mujoco_trajectory(
     benchmark_id: int,
     checkpoint_step: int,
     episode_num: int,
+    start_id: int = 0,
 ):
     """
     Return a browser-friendly sequence of MuJoCo states for trajectory replay.
-
-    Existing MetaWorld recordings already store the exact state pair we need
-    (`qpos`, `qvel`) under `data/env_states`, so this keeps the first viewer path
-    compatible with data that has already been collected.
     """
 
     env_component = process_env_name(env_name)
-    env_states_path = (
-        Path("data")
-        / "env_states"
-        / env_component
-        / f"{env_component}_{benchmark_id}_{checkpoint_step}"
-        / f"env_states_{episode_num}.npy"
+    env_states_path = resolve_artifact_path(
+        category="env_states",
+        env_name=env_component,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
     )
     if not env_states_path.is_file():
         raise HTTPException(status_code=404, detail="MuJoCo trajectory state file not found")
@@ -325,33 +353,151 @@ async def get_mujoco_trajectory(
     }
 
 
+def _load_or_build_text_trajectory(
+    env_name: str,
+    benchmark_id: int,
+    checkpoint_step: int,
+    episode_num: int,
+    start_id: int = 0,
+) -> dict[str, Any] | None:
+    """Load `data/text_trajectories/.../start_<sid>/episode_<episode_num>.json` or reconstruct & cache on demand."""
+    from rlhfblender.data_collection.llm_text_trajectory_env import (
+        build_text_trajectory_payload,
+        is_text_environment_id,
+        save_text_trajectory_json,
+    )
+
+    env_component = process_env_name(env_name)
+    json_path = resolve_artifact_path(
+        category="text_trajectories",
+        env_name=env_component,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
+    )
+
+    if json_path.is_file():
+        try:
+            return json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to parse cached text trajectory %s: %s", json_path, exc)
+
+    if not is_text_environment_id(env_name):
+        return None
+
+    env_states_path = resolve_artifact_path(
+        category="env_states",
+        env_name=env_component,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
+    )
+    episode_npz_path = resolve_artifact_path(
+        category="episodes",
+        env_name=env_component,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
+    )
+
+    raw_states = None
+    actions = None
+    rewards = None
+    infos = None
+
+    if env_states_path.is_file():
+        raw_states = np.load(env_states_path, allow_pickle=True)
+    if episode_npz_path.is_file():
+        with np.load(episode_npz_path, allow_pickle=True) as ep_data:
+            if "actions" in ep_data:
+                actions = ep_data["actions"]
+            if "rewards" in ep_data:
+                rewards = ep_data["rewards"]
+            if "infos" in ep_data:
+                infos = ep_data["infos"]
+            if raw_states is None and "env_states" in ep_data:
+                raw_states = ep_data["env_states"]
+
+    if raw_states is None and infos is None:
+        return None
+
+    payload = build_text_trajectory_payload(
+        env_name=env_component,
+        episode_num=episode_num,
+        env_states=raw_states,
+        actions=actions,
+        rewards=rewards,
+        infos=infos,
+    )
+    if payload is not None:
+        try:
+            write_path = resolve_artifact_path(
+                category="text_trajectories",
+                env_name=env_component,
+                benchmark_id=benchmark_id,
+                checkpoint_step=checkpoint_step,
+                episode_num=episode_num,
+                start_id=start_id,
+                for_write=True,
+            )
+            save_text_trajectory_json(payload, write_path)
+        except Exception as exc:
+            logger.debug("Could not cache reconstructed text trajectory %s: %s", json_path, exc)
+    return payload
+
+
+@router.get("/get_text_trajectory", response_model=dict[str, Any], tags=["DATA"])
+async def get_text_trajectory(
+    env_name: str,
+    benchmark_id: int,
+    checkpoint_step: int,
+    episode_num: int,
+    start_id: int = 0,
+):
+    """Return structured JSON chat/chunk trajectory for text-based RL environments."""
+    payload = _load_or_build_text_trajectory(
+        env_name=env_name,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="No text trajectory available for this episode")
+    return payload
+
+
 @router.get("/get_thumbnail", response_class=FileResponse)
 async def get_thumbnail(
     env_name: str,
     benchmark_id: int,
     checkpoint_step: int,
     episode_num: int,
+    start_id: int = 0,
 ):
     """
     Should return a telling thumbnail at some point, right now just fetches
-    the first frame of an episode.
+    the saved thumbnail of an episode.
     """
-    return FileResponse(
-        os.path.join(
-            "data",
-            "thumbnails",
-            process_env_name(env_name),
-            f"{process_env_name(env_name)}_{benchmark_id}_{checkpoint_step}",
-            f"{episode_num}.jpg",
-        ),
-        media_type="image/jpg",
+    thumb_path = resolve_artifact_path(
+        category="thumbnails",
+        env_name=env_name,
+        benchmark_id=benchmark_id,
+        checkpoint_step=checkpoint_step,
+        episode_num=episode_num,
+        start_id=start_id,
     )
+    return FileResponse(str(thumb_path), media_type="image/jpg")
 
 
 class DetailRequest(BaseModel):
     env_name: str
     benchmark_id: int
     checkpoint_step: int
+    start_id: int = 0
     episode_num: int
 
 
@@ -370,12 +516,15 @@ async def get_single_step_details(request: SingleStepDetailRequest):
     if db_env is not None:
         action_space = db_env.action_space_info
 
-    episode_path = os.path.join(
-        "data",
-        "episodes",
-        process_env_name(request.env_name),
-        f"{process_env_name(request.env_name)}_{request.benchmark_id}_{request.checkpoint_step}",
-        f"benchmark_{request.episode_num}.npz",
+    episode_path = str(
+        resolve_artifact_path(
+            category="episodes",
+            env_name=request.env_name,
+            benchmark_id=request.benchmark_id,
+            checkpoint_step=request.checkpoint_step,
+            episode_num=request.episode_num,
+            start_id=request.start_id,
+        )
     )
 
     try:
@@ -439,12 +588,13 @@ async def get_actions_for_episode(request: DetailRequest):
     Returns a list of all actions for a given episode
     """
     episode_benchmark_data = np.load(
-        os.path.join(
-            "data",
-            "episodes",
-            process_env_name(request.env_name),
-            f"{process_env_name(request.env_name)}_{request.benchmark_id}_{request.checkpoint_step}",
-            f"benchmark_{request.episode_num}.npz",
+        resolve_artifact_path(
+            category="episodes",
+            env_name=request.env_name,
+            benchmark_id=request.benchmark_id,
+            checkpoint_step=request.checkpoint_step,
+            episode_num=request.episode_num,
+            start_id=request.start_id,
         ),
         allow_pickle=True,
     )
@@ -531,15 +681,18 @@ async def get_cluster_frames(request: ClusterFrameRequest):
             env_name = episode_info.get("env_name", "")
             benchmark_id = episode_info.get("benchmark_id", 0)
             checkpoint_step = episode_info.get("checkpoint_step", 0)
+            start_id = normalize_start_id(episode_info.get("start_id", 0))
             episode_num = episode_info.get("episode_num", 0)
 
-            # Construct video path using same pattern as get_video endpoint
-            video_path = os.path.join(
-                "data",
-                "renders",
-                process_env_name(env_name),
-                f"{process_env_name(env_name)}_{benchmark_id}_{checkpoint_step}",
-                f"{episode_num}.mp4",
+            video_path = str(
+                resolve_artifact_path(
+                    category="renders",
+                    env_name=env_name,
+                    benchmark_id=benchmark_id,
+                    checkpoint_step=checkpoint_step,
+                    episode_num=episode_num,
+                    start_id=start_id,
+                )
             )
 
             if not os.path.exists(video_path):
@@ -556,6 +709,56 @@ async def get_cluster_frames(request: ClusterFrameRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error extracting frames: {e!s}")
+
+
+@router.post("/get_cluster_text_states", response_model=list[dict[str, Any]], tags=["DATA"])
+async def get_cluster_text_states(request: ClusterFrameRequest):
+    """Return structured text/chat step snippets for cluster inspection in text-based RL environments."""
+    snippets: list[dict[str, Any]] = []
+    for step_idx, episode_info in zip(request.cluster_indices, request.episode_data):
+        env_name = str(episode_info.get("env_name", ""))
+        benchmark_id = int(episode_info.get("benchmark_id", 0))
+        checkpoint_step = int(episode_info.get("checkpoint_step", 0))
+        start_id = normalize_start_id(episode_info.get("start_id", 0))
+        episode_num = int(episode_info.get("episode_num", 0))
+
+        payload = _load_or_build_text_trajectory(
+            env_name=env_name,
+            benchmark_id=benchmark_id,
+            checkpoint_step=checkpoint_step,
+            episode_num=episode_num,
+            start_id=start_id,
+        )
+        if not payload or not payload.get("steps"):
+            snippets.append(
+                {
+                    "episode_num": episode_num,
+                    "step": int(step_idx),
+                    "available": False,
+                }
+            )
+            continue
+
+        steps = payload["steps"]
+        clamped_step = max(0, min(int(step_idx), len(steps) - 1))
+        step_obj = steps[clamped_step]
+        snippets.append(
+            {
+                "episode_num": episode_num,
+                "step": int(step_idx),
+                "available": True,
+                "domain": payload.get("domain", ""),
+                "prompt": payload.get("prompt", ""),
+                "stage_label": step_obj.get("stage_label", f"Step {clamped_step}"),
+                "strategy": step_obj.get("strategy"),
+                "strategy_label": step_obj.get("strategy_label"),
+                "new_chunk": step_obj.get("new_chunk"),
+                "full_text": step_obj.get("full_text", ""),
+                "chunks_count": len(step_obj.get("chunks") or []),
+                "total_stages": payload.get("total_stages", len(steps)),
+            }
+        )
+    return snippets
 
 
 def extract_frame_from_video(video_path: str, frame_index: int) -> str | None:
@@ -596,13 +799,55 @@ def extract_frame_from_video(video_path: str, frame_index: int) -> str | None:
         return None
 
 
+MAX_ACTIVE_PARTICIPANT_SESSIONS = 256
+
+
+def _ensure_session_stores(app_state: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    if not hasattr(app_state, "session_samplers"):
+        app_state.session_samplers = {}
+    if not hasattr(app_state, "session_translators"):
+        app_state.session_translators = {}
+    if not hasattr(app_state, "session_loggers"):
+        app_state.session_loggers = {}
+    return app_state.session_samplers, app_state.session_translators, app_state.session_loggers
+
+
+def _get_session_sampler(app_state: Any, session_id: str | None = None, experiment_id: int | str | None = None):
+    samplers, _, _ = _ensure_session_stores(app_state)
+    if session_id and session_id in samplers:
+        return samplers[session_id]
+    if experiment_id is not None:
+        try:
+            exp_int = int(experiment_id)
+            for s in reversed(list(samplers.values())):
+                if getattr(s, "experiment", None) is not None and int(s.experiment.id) == exp_int:
+                    return s
+        except (TypeError, ValueError):
+            pass
+    if samplers:
+        return next(reversed(samplers.values()))
+    return app_state.sampler
+
+
+def _get_session_translator(app_state: Any, session_id: str | None = None):
+    _, translators, _ = _ensure_session_stores(app_state)
+    if session_id and session_id in translators:
+        return translators[session_id]
+    if translators:
+        return next(reversed(translators.values()))
+    return app_state.feedback_translator
+
+
 @router.post("/reset_sampler")
 async def reset_sampler(request: Request):
     """
-    Resets the sampler for the given experiment
+    Resets an isolated sampler, feedback translator, and logger for a participant session.
     """
+    from rlhfblender.data_collection.feedback_translator import FeedbackTranslator
+    from rlhfblender.data_collection.sampler import Sampler
+
     experiment_id = request.query_params.get("experiment_id", None)
-    sampling_strategy = request.query_params.get("sampling_strategy", None)
+    sampling_strategy = request.query_params.get("sampling_strategy", None) or "sequential"
     session_name = request.query_params.get("session_name", None)
     phase = request.query_params.get("phase", None)
 
@@ -627,9 +872,12 @@ async def reset_sampler(request: Request):
         if phase:
             custom_logger_id = f"{session_name}_phase_{phase}"
 
+    create_logger_fn = getattr(request.app.state, "create_logger", None)
+    session_logger = create_logger_fn(experiment, environment) if callable(create_logger_fn) else request.app.state.logger
+
     try:
         session_id = await asyncio.wait_for(
-            request.app.state.logger.reset(
+            session_logger.reset(
                 experiment,
                 environment,
                 custom_logger_id=custom_logger_id,
@@ -647,13 +895,31 @@ async def reset_sampler(request: Request):
             detail="Logger reset timed out (possible Google Sheets connectivity issue).",
         ) from exc
 
-    print("Resetting sampler:", experiment_id, experiment.env_id, sampling_strategy)
+    print("Resetting isolated session sampler:", session_id, experiment_id, experiment.env_id, sampling_strategy)
 
-    request.app.state.sampler.set_sampler(
-        experiment, environment, request.app.state.logger, sampling_strategy=sampling_strategy
-    )
+    samplers, translators, loggers = _ensure_session_stores(request.app.state)
 
-    request.app.state.feedback_translator.set_translator(experiment, environment, request.app.state.logger)
+    session_sampler = Sampler(experiment, environment, os.path.join("data", "renders"), logger=session_logger)
+    session_sampler.set_sampler(experiment, environment, session_logger, sampling_strategy=sampling_strategy)
+
+    session_translator = FeedbackTranslator(experiment, environment, logger=session_logger)
+    session_translator.set_translator(experiment, environment, session_logger)
+
+    # Evict oldest sessions if over capacity
+    while len(samplers) >= MAX_ACTIVE_PARTICIPANT_SESSIONS:
+        oldest_key = next(iter(samplers))
+        samplers.pop(oldest_key, None)
+        translators.pop(oldest_key, None)
+        loggers.pop(oldest_key, None)
+
+    samplers[session_id] = session_sampler
+    translators[session_id] = session_translator
+    loggers[session_id] = session_logger
+
+    # Keep global pointers updated as fallback for legacy single-user callers without session_id
+    request.app.state.sampler = session_sampler
+    request.app.state.feedback_translator = session_translator
+    request.app.state.logger = session_logger
 
     return {
         "session_id": session_id,
@@ -664,7 +930,7 @@ async def reset_sampler(request: Request):
 @router.post("/step_sampler")
 async def step_sampler(request: Request):
     """
-    Steps the sampler to return the next batch of episodes
+    Steps the session's sampler to return the next batch of episodes
     """
     session_id = request.query_params.get("session_id", None)
     exp_id = request.query_params.get("experiment_id", None)
@@ -676,23 +942,27 @@ async def step_sampler(request: Request):
     updated_experiment = await db_handler.get_single_entry(database, Experiment, key=exp_id)
 
     if updated_experiment is not None:
-        request.app.state.sampler.step_sampler(updated_experiment)
+        sampler = _get_session_sampler(request.app.state, session_id=session_id, experiment_id=exp_id)
+        sampler.step_sampler(updated_experiment)
 
 
 @router.get("/get_all_episodes", response_model=list[EpisodeID])
-async def get_all_episodes(request: Request):
+async def get_all_episodes(
+    request: Request,
+    session_id: str | None = None,
+    experiment_id: int | None = None,
+):
     """
-    Returns all episodes for the current configuration of the sampler
-    :param request:
-    :return:
+    Returns all episodes for the session's sampler (falling back to the matching experiment or latest sampler).
     """
-    return request.app.state.sampler.get_full_episode_list()
+    sampler = _get_session_sampler(request.app.state, session_id=session_id, experiment_id=experiment_id)
+    return sampler.get_full_episode_list()
 
 
 @router.post("/give_feedback")
 async def give_feedback(request: Request):
     """
-    Provides feedback for a given episode
+    Provides feedback for a given episode, routed to the isolated session translator.
     """
     ui_feedback = await request.json()
     if not ui_feedback:
@@ -700,7 +970,8 @@ async def give_feedback(request: Request):
 
     for feedback in ui_feedback:
         feedback = UnprocessedFeedback(**feedback)
-        request.app.state.feedback_translator.give_feedback(feedback.session_id, feedback)
+        translator = _get_session_translator(request.app.state, session_id=feedback.session_id)
+        translator.give_feedback(feedback.session_id, feedback)
 
     return "Feedback received"
 
@@ -858,13 +1129,20 @@ async def submit_current_feedback(request: Request):
     if session_id is None:
         return "No session id given"
 
-    # Process feedback through the feedback translator
-    processed_feedback = request.app.state.feedback_translator.process()
+    # Process feedback through the session-isolated feedback translator
+    translator = _get_session_translator(request.app.state, session_id=session_id)
+    processed_feedback = translator.process()
+    if not processed_feedback:
+        cached = getattr(translator, "last_processed_by_session", {}).get(session_id)
+        if not cached:
+            cached = getattr(request.app.state.feedback_translator, "last_processed_by_session", {}).get(session_id)
+        if cached:
+            processed_feedback = cached
 
     print(f"Current session_id: {session_id}")
     print(f"Processed feedback count: {len(processed_feedback) if processed_feedback else 0}")
 
-    if processed_feedback is not None and save_dynamic_rlhf:
+    if processed_feedback and (save_dynamic_rlhf or len(processed_feedback) > 0):
         # Save processed feedback as pickle file for training integration
         feedback_dir = f"sessions/{session_id}"
         os.makedirs(feedback_dir, exist_ok=True)

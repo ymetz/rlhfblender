@@ -96,6 +96,7 @@ class Target(BaseModel):
     benchmark_type: str = ""
     benchmark_id: int = -1
     checkpoint_step: int = -1
+    start_id: int = 0
     episode_num: int = -1
 
 

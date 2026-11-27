@@ -18,18 +18,18 @@ class UnifiedNetwork(LightningModule):
     def __init__(
         self,
         input_spaces: Tuple[gym.spaces.Space, gym.spaces.Space],
-        layer_num: int = 6,
+        layer_num: int = 4,
         output_dim: int = 1,
-        hidden_dim: int = 256,
+        hidden_dim: int = 64,
         action_hidden_dim: int = 32,
         feedback_types: List[str] = None,
-        learning_rate: float = 1e-5,
+        learning_rate: float = 1e-3,
         cnn_channels: List[int] = None,
         activation_function: Type[nn.Module] = nn.ReLU,
         last_activation: Union[Type[nn.Module], None] = None,
         ensemble_count: int = 4,
-        masksemble_scale: float = 1.8,
-        feedback_embedding_dim: int = 32,
+        masksemble_scale: float = 2.4,
+        feedback_embedding_dim: int = 16,
     ):
         super().__init__()
 

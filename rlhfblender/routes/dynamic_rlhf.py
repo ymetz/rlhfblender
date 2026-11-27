@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import os
 import random
 import re
@@ -8,6 +9,7 @@ import uuid
 from types import SimpleNamespace
 from typing import Any
 
+import gymnasium as gym
 from databases import Database
 from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.responses import JSONResponse
@@ -15,8 +17,9 @@ from multi_type_feedback.dynamic_rlhf_human import DynamicRLHF
 from pydantic import BaseModel
 from train_baselines.exp_manager import ExperimentManager
 
+from rlhfblender.data_collection.environment_handler import _register_builtin_custom_envs
 from rlhfblender.data_handling import database_handler as db_handler
-from rlhfblender.data_models.global_models import Experiment
+from rlhfblender.data_models.global_models import Environment, Experiment
 from rlhfblender.live_learning import pipeline
 from rlhfblender.live_learning.projection_job import resolve_joint_projection_path
 from rlhfblender.utils.data_generation import register_experiment
@@ -39,6 +42,9 @@ LIVE_PROJECT = os.environ.get("RLHFBLENDER_LIVE_PROJECT", "RLHF-Blender-Live")
 # 16-64 envs incl. the learned-reward wrapper (env stepping ~10K vs ~4.5K steps/s).
 DEFAULT_RL_STEPS = 100_000
 DEFAULT_VEC_ENV_TYPE = "subproc"
+DEFAULT_TRAJECTORIES_PER_PHASE = 15
+DEFAULT_PHASE1_COMPARISONS = 20
+DEFAULT_SUBSEQUENT_COMPARISONS = 15
 
 # Default PPO overrides for live training (merged below any per-setup ``rl_hyperparams``).
 # 32 subproc envs saturate env stepping on a 10-core machine; with batch 1024 / 10 epochs a 100K-step
@@ -46,15 +52,66 @@ DEFAULT_VEC_ENV_TYPE = "subproc"
 # steps per 100K env steps, and achieves the best ground-truth reward & success gain per wall-clock
 # second (batch 512 is ~18s at ~2K grad steps; batch 256 is ~20s at ~4K grad steps).
 # Disable with RLHFBLENDER_LIVE_PPO_DEFAULTS=0.
-DEFAULT_LIVE_PPO_HYPERPARAMS = {"n_envs": 32, "n_steps": 256, "batch_size": 1024, "n_epochs": 10}
+DEFAULT_LIVE_PPO_HYPERPARAMS = {
+    "n_envs": 32,
+    "n_steps": 256,
+    "batch_size": 1024,
+    "n_epochs": 10,
+    "clip_range": 0.2,
+    "target_kl": 0.02,
+}
+
+# Browser/Playwright-backed environments launch a Chromium instance per env; keep live PPO lightweight.
+DEFAULT_BROWSER_ENV_PPO_HYPERPARAMS = {
+    "n_envs": 1,
+    "n_steps": 256,
+    "batch_size": 64,
+    "n_epochs": 10,
+    "clip_range": 0.2,
+    "target_kl": 0.02,
+}
 
 
-def effective_rl_hyperparams(algorithm: str, overrides: dict[str, Any] | None) -> dict[str, Any] | None:
+def _is_browser_backed_env(env_id: str | None) -> bool:
+    return "dash-driving" in str(env_id or "").lower()
+
+
+def effective_rl_hyperparams(
+    algorithm: str,
+    overrides: dict[str, Any] | None,
+    env_id: str | None = None,
+) -> dict[str, Any] | None:
     defaults: dict[str, Any] = {}
     if str(algorithm).lower() == "ppo" and os.environ.get("RLHFBLENDER_LIVE_PPO_DEFAULTS", "1") != "0":
-        defaults = dict(DEFAULT_LIVE_PPO_HYPERPARAMS)
+        defaults = dict(
+            DEFAULT_BROWSER_ENV_PPO_HYPERPARAMS if _is_browser_backed_env(env_id) else DEFAULT_LIVE_PPO_HYPERPARAMS
+        )
     merged = {**defaults, **(overrides or {})}
     return merged or None
+
+
+async def _ensure_gym_env_registered(env_id: str) -> None:
+    """Ensure built-in and DB-registered custom environments are registered in Gymnasium."""
+    _register_builtin_custom_envs()
+    if env_id in gym.envs.registry or "metaworld" in env_id.lower():
+        return
+    try:
+        db_env = await db_handler.get_single_entry(
+            database, Environment, key=env_id, key_column="registration_id"
+        )
+    except Exception:
+        db_env = None
+    if db_env is None:
+        return
+    for pkg in getattr(db_env, "additional_gym_packages", None) or []:
+        if pkg:
+            try:
+                importlib.import_module(pkg)
+            except ImportError:
+                pass
+    entry_point = getattr(db_env, "gym_entry_point", None)
+    if entry_point and env_id not in gym.envs.registry:
+        gym.register(id=env_id, entry_point=entry_point)
 
 # Session states in which a training iteration is still running
 RUNNING_STATES = {
@@ -151,7 +208,7 @@ def parse_live_options(query_params: Any, body: dict[str, Any] | None) -> dict[s
 
     Supported options (all optional):
         compute_projections   - compute 2D projection + reward/uncertainty grid (visual interactive UI)
-        n_trajectories        - number of trajectories to collect per phase (default 10)
+        n_trajectories        - number of trajectories to collect per phase (default 15)
         segment_length        - max steps per trajectory (default 200)
         rl_steps_per_iteration- RL steps per phase (default 100K, env RLHFBLENDER_LIVE_RL_STEPS)
         num_iterations        - planned number of retraining phases (default 5)
@@ -173,7 +230,7 @@ def parse_live_options(query_params: Any, body: dict[str, Any] | None) -> dict[s
 
     return {
         "compute_projections": _parse_bool(pick("compute_projections"), True),
-        "n_trajectories": max(1, _parse_int(pick("n_trajectories"), 10)),
+        "n_trajectories": max(1, _parse_int(pick("n_trajectories"), DEFAULT_TRAJECTORIES_PER_PHASE)),
         "segment_length": max(1, _parse_int(pick("segment_length"), 200)),
         "rl_steps_per_iteration": _parse_int(
             pick("rl_steps_per_iteration"), _parse_int(os.environ.get("RLHFBLENDER_LIVE_RL_STEPS"), DEFAULT_RL_STEPS)
@@ -183,6 +240,8 @@ def parse_live_options(query_params: Any, body: dict[str, Any] | None) -> dict[s
         "init_from_checkpoint": _parse_bool(pick("init_from_checkpoint"), True),
         "vec_env_type": vec_env_type if vec_env_type in {"dummy", "subproc"} else DEFAULT_VEC_ENV_TYPE,
         "rl_hyperparams": dict(rl_hyperparams) if isinstance(rl_hyperparams, dict) else None,
+        "phase1_comparisons": max(1, _parse_int(pick("phase1_comparisons"), DEFAULT_PHASE1_COMPARISONS)),
+        "subsequent_comparisons": max(1, _parse_int(pick("subsequent_comparisons"), DEFAULT_SUBSEQUENT_COMPARISONS)),
     }
 
 
@@ -270,6 +329,7 @@ async def ensure_live_experiment(base_exp: Experiment, training_session_id: str)
         framework=base_exp.framework,
         project=LIVE_PROJECT,
         exp_kwargs={"demo_gen_environment_config": base_exp.demo_gen_environment_config or {}},
+        environment_config=base_exp.environment_config,
     )
     return await db_handler.get_single_entry(database, Experiment, key=live_name, key_column="exp_name")
 
@@ -281,7 +341,7 @@ async def initialize_dynamic_rlhf_session(
     resume_from_checkpoint: int = None,
     pretrained_policy_path: str | None = None,
     rl_steps_per_iteration: int | None = None,
-    n_feedback_per_iteration: int = 10,
+    n_feedback_per_iteration: int = DEFAULT_SUBSEQUENT_COMPARISONS,
     rl_hyperparams: dict[str, Any] | None = None,
     vec_env_type: str | None = None,
 ) -> dict[str, Any]:
@@ -296,10 +356,26 @@ async def initialize_dynamic_rlhf_session(
     if exp is None:
         raise ValueError("No experiment found")
 
+    await _ensure_gym_env_registered(exp.env_id)
+
     session_folder = f"dynamic_rlhf_models/{_sanitize_name(session_id)}"
-    env_kwargs = (exp.environment_config or {}).get("env_kwargs", {})
+    env_cfg = dict(exp.environment_config or {})
+    env_kwargs = dict(env_cfg.get("env_kwargs") or {})
+    obs_norm_cfg = env_cfg.get("observation_normalization")
+    if isinstance(obs_norm_cfg, dict) and obs_norm_cfg.get("enabled", True):
+        env_kwargs["observation_normalization"] = obs_norm_cfg
 
     def _build() -> DynamicRLHF:
+        _register_builtin_custom_envs()
+        merged_hp = dict(effective_rl_hyperparams(exp.algorithm, rl_hyperparams, env_id=exp.env_id) or {})
+        if isinstance(obs_norm_cfg, dict) and obs_norm_cfg.get("enabled", True):
+            merged_hp["env_wrapper"] = [
+                {"rlhfblender.utils.obs_normalization.StructuredObsNormWrapper": {"config": obs_norm_cfg}}
+            ]
+        default_vec_type = "dummy" if _is_browser_backed_env(exp.env_id) else DEFAULT_VEC_ENV_TYPE
+        resolved_vec_type = vec_env_type or os.environ.get("RLHFBLENDER_LIVE_VEC_ENV") or default_vec_type
+        if _is_browser_backed_env(exp.env_id) and vec_env_type is None and not os.environ.get("RLHFBLENDER_LIVE_VEC_ENV"):
+            resolved_vec_type = "dummy"
         # Create ExperimentManager for proper hyperparameter loading
         exp_manager = ExperimentManager(
             args=SimpleNamespace(),
@@ -307,10 +383,10 @@ async def initialize_dynamic_rlhf_session(
             env_id=exp.env_id,
             log_folder=session_folder,
             trained_agent=pretrained_policy_path or "",
-            # "subproc" parallelises env stepping during RL training (useful for many/slow envs)
-            vec_env_type=vec_env_type or os.environ.get("RLHFBLENDER_LIVE_VEC_ENV", DEFAULT_VEC_ENV_TYPE),
+            # "subproc" parallelises env stepping during RL training (except browser-backed envs)
+            vec_env_type=resolved_vec_type,
             # Optional overrides of the algorithm hyperparams (e.g. n_envs / n_steps / batch_size)
-            hyperparams=effective_rl_hyperparams(exp.algorithm, rl_hyperparams),
+            hyperparams=merged_hp or None,
         )
 
         # Get hyperparameters and total timesteps from ExperimentManager
@@ -328,10 +404,10 @@ async def initialize_dynamic_rlhf_session(
             n_feedback_per_iteration=n_feedback_per_iteration,
             feedback_buffer_size=1000,
             rl_steps_per_iteration=rl_steps,
-            reward_training_epochs=10,
+            reward_training_epochs=20,
             device="cpu",
             num_ensemble_models=4,
-            initial_feedback_count=10,
+            initial_feedback_count=DEFAULT_PHASE1_COMPARISONS,
             seed=42,
             exp_manager=exp_manager,
         )
@@ -425,7 +501,10 @@ async def get_dynamic_rlhf_config():
     """Server-side defaults for the live learning loop (used by the UI to pick the training mode)."""
     return {
         "simulate_training": is_simulation_mode(),
-        "default_rollout_workers": pipeline.default_num_rollout_workers(10),
+        "default_rollout_workers": pipeline.default_num_rollout_workers(DEFAULT_TRAJECTORIES_PER_PHASE),
+        "default_trajectories_per_phase": DEFAULT_TRAJECTORIES_PER_PHASE,
+        "default_phase1_comparisons": DEFAULT_PHASE1_COMPARISONS,
+        "default_subsequent_comparisons": DEFAULT_SUBSEQUENT_COMPARISONS,
     }
 
 
@@ -577,7 +656,7 @@ async def _ensure_session_initialized(session: dict[str, Any]) -> None:
         num_iterations=init["num_iterations"],
         pretrained_policy_path=init.get("pretrained_policy_path"),
         rl_steps_per_iteration=init.get("rl_steps_per_iteration"),
-        n_feedback_per_iteration=init.get("n_trajectories", 10),
+        n_feedback_per_iteration=init.get("subsequent_comparisons", DEFAULT_SUBSEQUENT_COMPARISONS),
         rl_hyperparams=init.get("rl_hyperparams"),
         vec_env_type=init.get("vec_env_type"),
     )
@@ -631,6 +710,8 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
         init_info = session.get("pending_init") or {}
         existing_drlhf = session.get("drlhf")
         env_name = session.get("env_name") or init_info.get("env_id")
+        if _is_browser_backed_env(env_name) and options["n_workers"] is None:
+            n_workers = min(n_workers, 2)
         if existing_drlhf is not None:
             env_kwargs, env_seed = dict(existing_drlhf.env_kwargs or {}), existing_drlhf.seed
         else:
@@ -911,7 +992,14 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
                 "experiment_name": live_exp.exp_name,
                 "base_experiment_id": base_exp.id,
                 "env_name": live_exp.env_id,
-                "env_kwargs": (live_exp.environment_config or {}).get("env_kwargs", {}),
+                "env_kwargs": {
+                    **((live_exp.environment_config or {}).get("env_kwargs") or {}),
+                    **(
+                        {"observation_normalization": live_exp.environment_config["observation_normalization"]}
+                        if isinstance((live_exp.environment_config or {}).get("observation_normalization"), dict)
+                        else {}
+                    ),
+                },
                 "algorithm": live_exp.algorithm,
                 "save_path": f"dynamic_rlhf_models/{_sanitize_name(session_id)}",
                 "training_step": 0,
@@ -920,11 +1008,19 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
                 "pending_init": {
                     "experiment_id": live_exp.id,
                     "env_id": live_exp.env_id,
-                    "env_kwargs": (live_exp.environment_config or {}).get("env_kwargs", {}),
+                    "env_kwargs": {
+                        **((live_exp.environment_config or {}).get("env_kwargs") or {}),
+                        **(
+                            {"observation_normalization": live_exp.environment_config["observation_normalization"]}
+                            if isinstance((live_exp.environment_config or {}).get("observation_normalization"), dict)
+                            else {}
+                        ),
+                    },
                     "num_iterations": options["num_iterations"],
                     "pretrained_policy_path": pretrained_policy_path,
                     "rl_steps_per_iteration": options["rl_steps_per_iteration"],
                     "n_trajectories": options["n_trajectories"],
+                    "subsequent_comparisons": options["subsequent_comparisons"],
                     "rl_hyperparams": options["rl_hyperparams"],
                     "vec_env_type": options["vec_env_type"],
                 },

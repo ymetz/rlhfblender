@@ -24,11 +24,18 @@ from scipy import spatial
 from sklearn.cluster import DBSCAN
 
 from rlhfblender.data_handling.database_handler import get_single_entry
-from rlhfblender.data_models.global_models import Experiment
+from rlhfblender.data_models.global_models import EpisodeID, Experiment
 
 # Import the InverseProjectionHandler
 from rlhfblender.projections.inverse_projection_handler import InverseProjectionHandler
 from rlhfblender.projections.projection_handler import ProjectionHandler
+from rlhfblender.utils.benchmark_paths import (
+    build_projection_hash,
+    legacy_projection_hash,
+    list_available_episodes,
+    normalize_start_id,
+    resolve_artifact_path,
+)
 from rlhfblender.utils.observations import numeric_observations
 
 database = Database(os.environ.get("RLHFBLENDER_DB_HOST", "sqlite:///rlhfblender.db"))
@@ -40,18 +47,6 @@ INVERSE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 # Create directory for caching inverse projection results
 INVERSE_CACHE_DIR = Path("data/saved_projections")
 INVERSE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-
-class EpisodeID(BaseModel):
-    """
-    Identifies a specific episode to load data from.
-    """
-
-    env_name: str = ""  # e.g.: BreakoutNoFrameskip-v4
-    benchmark_type: str = ""  # e.g.: trained
-    benchmark_id: int = -1  # e.g.: 1
-    checkpoint_step: int = -1  # e.g.: 1000000
-    episode_num: int = -1  # e.g.: 0
 
 
 class InverseProjectionOptions(BaseModel):
@@ -79,77 +74,33 @@ def process_env_name(env_name: str) -> str:
 
 
 # Function to get available episodes for a given configuration
-def get_available_episodes(experiment: Experiment, checkpoint_step: int) -> list[int]:
+def get_available_episodes(experiment: Experiment, checkpoint_step: int, start_id: int = 0) -> list[int]:
     """
-    Find all available episode numbers for a given configuration.
-
-    Args:
-        env_name: Environment name
-        benchmark_type: Type of benchmark (e.g., 'trained', 'random')
-        checkpoint_step: Checkpoint step
-
-    Returns:
-        List of available episode numbers
+    Find all available rollout numbers for a given `(experiment, checkpoint_step, start_id)`.
     """
-
-    base_dir = os.path.join(
-        "data",
-        "episodes",
-        process_env_name(experiment.env_id),
-        f"{process_env_name(experiment.env_id)}_{experiment.id}_{checkpoint_step}",
+    return list_available_episodes(
+        env_name=experiment.env_id,
+        benchmark_id=experiment.id,
+        checkpoint_step=checkpoint_step,
+        start_id=start_id,
     )
-
-    print("Checking for available episodes in:", base_dir)
-
-    # Check if directory exists
-    if not os.path.exists(base_dir):
-        return []
-
-    # Find all benchmark files
-    episode_files = glob.glob(os.path.join(base_dir, "benchmark_*.npz"))
-
-    # Extract episode numbers
-    episode_nums = []
-    for file_path in episode_files:
-        file_name = os.path.basename(file_path)
-        try:
-            episode_num = int(file_name.split("_")[1].split(".")[0])
-            episode_nums.append(episode_num)
-        except (IndexError, ValueError):
-            continue
-
-    return sorted(episode_nums)
 
 
 # Function to get episode file path
 def get_episode_file_path(episode_id: EpisodeID, data_type: str = "episodes") -> str:
     """
-    Generate file path for a specific episode and data type.
-
-    Args:
-        episode_id: Episode identifier
-        data_type: Type of data to load (episodes, renders, thumbnails, rewards, uncertainty)
-
-    Returns:
-        Path to the requested file
+    Generate file path for a specific episode and data type (respecting `episode_id.start_id`).
     """
-    base_dir = os.path.join(
-        "data",
-        data_type,
-        process_env_name(episode_id.env_name),
-        f"{process_env_name(episode_id.env_name)}_{episode_id.benchmark_id}_{episode_id.checkpoint_step}",
+    return str(
+        resolve_artifact_path(
+            category=data_type,
+            env_name=episode_id.env_name,
+            benchmark_id=episode_id.benchmark_id,
+            checkpoint_step=episode_id.checkpoint_step,
+            episode_num=episode_id.episode_num,
+            start_id=getattr(episode_id, "start_id", 0),
+        )
     )
-
-    if data_type == "episodes":
-        return os.path.join(base_dir, f"benchmark_{episode_id.episode_num}.npz")
-    elif data_type in ["renders", "thumbnails"]:
-        file_ext = "mp4" if data_type == "renders" else "jpg"
-        return os.path.join(base_dir, f"{episode_id.episode_num}.{file_ext}")
-    elif data_type in ["rewards", "uncertainty"]:
-        data_prefix = "rewards" if data_type == "rewards" else "uncertainty"
-        return os.path.join(base_dir, f"{data_prefix}_{episode_id.episode_num}.npy")
-    else:
-        raise ValueError(f"Unknown data type: {data_type}")
 
 
 # Function to load episode data
@@ -180,10 +131,21 @@ async def load_episode_data(episodes: list[EpisodeID]) -> dict[str, np.ndarray]:
             print(f"Loading episode data from {episode_file}")
             episode_data = np.load(episode_file, allow_pickle=True)
 
-            # Collect data
-            obs_list.append(episode_data["obs"])
+            # Collect data (restoring terminal_observation on text environments when VecEnv auto-reset)
+            ep_obs = episode_data["obs"]
+            ep_dones = episode_data["dones"]
+            ep_infos = episode_data["infos"] if "infos" in episode_data else None
+            from rlhfblender.data_collection.llm_text_trajectory_env import (
+                is_text_environment_id,
+                restore_text_terminal_observations,
+            )
+
+            if is_text_environment_id(episode_id.env_name):
+                ep_obs = restore_text_terminal_observations(ep_obs, ep_dones, ep_infos)
+
+            obs_list.append(ep_obs)
             actions_list.append(episode_data["actions"])
-            dones_list.append(episode_data["dones"])
+            dones_list.append(ep_dones)
 
             # Add probs if they exist, otherwise use placeholder
             if "probs" in episode_data:
@@ -426,7 +388,11 @@ def compute_projections_and_clusters(
     print("Computing feature projection")
     feature_input = None  # we don't use it right now
     if feature_input is not None and feature_input.shape[0] > 0:
-        feature_projection = handler.fit(
+        aux_feature_handler = ProjectionHandler(
+            projection_method=projection_method, projection_props=projection_props
+        )
+        aux_feature_handler.embedding_method.n_components = 1 if use_one_d_projection else 2
+        feature_projection = aux_feature_handler.fit(
             feature_input,
             sequence_length=sequence_length,
             step_range=step_range,
@@ -437,10 +403,14 @@ def compute_projections_and_clusters(
     else:
         feature_projection = np.zeros((0, 2))
 
-    # Compute transition projection using UMAP
+    # Compute transition projection using a standalone handler (never the observation-space joint model)
     print("Computing transition projection")
     if transition_input is not None and transition_input.shape[0] > 0:
-        transition_projection = handler.fit(
+        aux_transition_handler = ProjectionHandler(
+            projection_method=projection_method, projection_props=projection_props
+        )
+        aux_transition_handler.embedding_method.n_components = 1 if use_one_d_projection else 2
+        transition_projection = aux_transition_handler.fit(
             transition_input,
             sequence_length=sequence_length,
             step_range=step_range,
@@ -1002,6 +972,11 @@ def compute_inverse_projection(
         }
 
         results = {"inverse_model_info": inverse_model_info, "grid_samples": grid_samples, "model_path": saved_model_path}
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(results), encoding="utf-8")
+        except Exception as cache_err:
+            print(f"Warning: could not write inverse cache {cache_file}: {cache_err}")
 
         print(
             f"Inverse projection completed. Grid: {inverse_options.grid_resolution}x{inverse_options.grid_resolution}, "
@@ -1031,28 +1006,15 @@ async def generate_projections(
     compute_inverse: bool = False,
     inverse_options: InverseProjectionOptions = InverseProjectionOptions(),
     joint_projection_path: str | None = None,
+    start_id: int = 0,
+    inverse_training_obs: np.ndarray | None = None,
+    inverse_training_coords: np.ndarray | None = None,
+    shared_inverse_cache_key: str | None = None,
 ) -> dict[str, Any]:
     """
-    Generate projections for episodes matching the given parameters.
-
-    Args:
-        experiment_id: Experiment/Benchmark ID
-        checkpoint_step: Checkpoint step
-        projection_method: Name of projection method to use
-        sequence_length: Sequence length for projection
-        step_range: Range of steps to include
-        reproject: Whether to reproject observations
-        use_one_d_projection: Whether to use 1D projection
-        append_time: Whether to append time information
-        projection_props: Additional projection properties
-        transition_embedding: Whether to compute transition embeddings
-        feature_embedding: Whether to compute feature embeddings
-        compute_inverse: Whether to compute inverse projection
-        inverse_options: Options for inverse projection
-
-    Returns:
-        Projection results and optionally inverse projection results
+    Generate projections for episodes matching `(experiment_id, checkpoint_step, start_id)`.
     """
+    sid = normalize_start_id(start_id)
 
     db_experiment: Experiment = await get_single_entry(
         database,
@@ -1063,10 +1025,13 @@ async def generate_projections(
     env_name = process_env_name(db_experiment.env_id)
 
     # Find available episodes
-    episode_nums = get_available_episodes(experiment=db_experiment, checkpoint_step=checkpoint_step)
+    episode_nums = get_available_episodes(experiment=db_experiment, checkpoint_step=checkpoint_step, start_id=sid)
 
     if not episode_nums:
-        print(f"No episodes found for {env_name} (benchmark_id={db_experiment.id}, checkpoint_step={checkpoint_step})")
+        print(
+            f"No episodes found for {env_name} (benchmark_id={db_experiment.id}, "
+            f"checkpoint_step={checkpoint_step}, start_id={sid})"
+        )
         return {
             "projection": [],
             "labels": [],
@@ -1078,7 +1043,7 @@ async def generate_projections(
             "inverse_results": None,
         }
 
-    print(f"Found {len(episode_nums)} episodes: {episode_nums}")
+    print(f"Found {len(episode_nums)} episodes (start_{sid}): {episode_nums}")
 
     # Create episode IDs
     episodes = [
@@ -1087,6 +1052,7 @@ async def generate_projections(
             benchmark_type="random" if db_experiment.framework == "random" else "trained",
             benchmark_id=db_experiment.id,
             checkpoint_step=checkpoint_step,
+            start_id=sid,
             episode_num=episode_num,
         )
         for episode_num in episode_nums
@@ -1094,9 +1060,30 @@ async def generate_projections(
 
     # Load episode data
     episode_data = await load_episode_data(episodes)
+    raw_episode_obs = episode_data["obs"]
+    proj_norm_cfg = (db_experiment.environment_config or {}).get("projection_normalization")
+    if proj_norm_cfg is None:
+        from rlhfblender.data_collection.llm_text_trajectory_env import (
+            DEFAULT_TEXT_PROJECTION_NORMALIZATION,
+            is_text_environment_id,
+        )
 
-    # Create projection hash for caching
-    projection_hash = f"{process_env_name(env_name)}_{db_experiment.id}_{checkpoint_step}_{projection_method}"
+        if is_text_environment_id(db_experiment.env_id):
+            proj_norm_cfg = DEFAULT_TEXT_PROJECTION_NORMALIZATION
+    if isinstance(proj_norm_cfg, dict) and proj_norm_cfg.get("enabled", True) and len(raw_episode_obs) > 0:
+        from rlhfblender.utils.obs_normalization import StructuredObsNormalizer
+
+        episode_data = {
+            **episode_data,
+            "obs": StructuredObsNormalizer(proj_norm_cfg).transform_batch(numeric_observations(raw_episode_obs)),
+        }
+
+    # Create projection hash for caching (with legacy start_0 read fallback)
+    projection_hash = build_projection_hash(env_name, db_experiment.id, checkpoint_step, projection_method, sid)
+    if sid == 0 and not (INVERSE_CACHE_DIR / f"{projection_hash}.npz").exists():
+        legacy_hash = legacy_projection_hash(env_name, db_experiment.id, checkpoint_step, projection_method)
+        if (INVERSE_CACHE_DIR / f"{legacy_hash}.npz").exists() and not compute_inverse:
+            projection_hash = legacy_hash
 
     # Compute projection
     projection_results = await compute_projection(
@@ -1120,14 +1107,17 @@ async def generate_projections(
     if compute_inverse and len(projection_results["projection"]) > 0:
         print("Computing inverse projection...")
 
-        # Convert projection coordinates to numpy array
-        coords_2d = np.array(projection_results["projection"])
+        coords_2d = (
+            np.asarray(inverse_training_coords, dtype=np.float64)
+            if inverse_training_coords is not None and len(inverse_training_coords) > 0
+            else np.array(projection_results["projection"])
+        )
+        original_data = (
+            np.asarray(inverse_training_obs)
+            if inverse_training_obs is not None and len(inverse_training_obs) > 0
+            else raw_episode_obs
+        )
 
-        # Get original data for inverse mapping
-        original_data = episode_data["obs"]
-
-        # Align sizes — cached projection may have more points than current episode data
-        # (e.g. the .npz cache was built from a larger run; obs is freshly loaded).
         if len(coords_2d) != len(original_data):
             n = min(len(coords_2d), len(original_data))
             print(
@@ -1137,48 +1127,46 @@ async def generate_projections(
             coords_2d = coords_2d[:n]
             original_data = original_data[:n]
 
-        # Look for a pre-trained global inverse-state model for this environment.
-        # Pattern: data/saved_projections/joint_obs_state/{env_name}_*_state_model.pkl
         global_model_path = None
         joint_obs_state_dir = Path("data/saved_projections/joint_obs_state")
         if joint_obs_state_dir.exists():
-            candidates = sorted(joint_obs_state_dir.glob(f"{env_name}_*_state_model.pkl"))
+            candidates = sorted(joint_obs_state_dir.glob(f"{env_name}_{db_experiment.id}_*_state_model.pkl"))
+            if not candidates and sid == 0:
+                candidates = sorted(joint_obs_state_dir.glob(f"{env_name}_*_state_model.pkl"))
             if candidates:
                 global_model_path = str(candidates[-1])
                 print(f"Found global inverse-state model: {global_model_path}")
 
-        # Load global bounds from joint projection if available
-        if joint_projection_path and inverse_options.auto_grid_range:
+        inv_opts = inverse_options.model_copy(deep=True)
+        if joint_projection_path and inv_opts.auto_grid_range:
             try:
                 print(f"Loading global bounds from joint projection: {joint_projection_path}")
                 with open(joint_projection_path) as f:
                     joint_metadata = json.load(f)
 
                 if "global_x_range" in joint_metadata and "global_y_range" in joint_metadata:
-                    # Use global bounds from joint projection
-                    inverse_options.x_range = tuple(joint_metadata["global_x_range"])
-                    inverse_options.y_range = tuple(joint_metadata["global_y_range"])
-                    inverse_options.auto_grid_range = False  # Use explicit ranges instead of auto
+                    inv_opts.x_range = tuple(joint_metadata["global_x_range"])
+                    inv_opts.y_range = tuple(joint_metadata["global_y_range"])
+                    inv_opts.auto_grid_range = False
                     print(
-                        f"Using global bounds from joint projection: x_range={inverse_options.x_range}, y_range={inverse_options.y_range}"
+                        f"Using global bounds from joint projection: x_range={inv_opts.x_range}, y_range={inv_opts.y_range}"
                     )
                 else:
                     print("Warning: Global bounds not found in joint projection metadata, using auto-computed bounds")
             except Exception as e:
                 print(f"Warning: Failed to load global bounds from joint projection: {e}")
 
-        # Compute inverse projection
         inverse_results = compute_inverse_projection(
             original_data=original_data,
             coords_2d=coords_2d,
-            inverse_options=inverse_options,
-            cache_key=projection_hash + "_inverse",
+            inverse_options=inv_opts,
+            cache_key=shared_inverse_cache_key or (projection_hash + "_inverse"),
             global_model_path=global_model_path,
         )
 
-    # Add inverse results to projection results
     projection_results["inverse_results"] = inverse_results
     projection_results["projection_hash"] = projection_hash
+    projection_results["start_id"] = sid
 
     return projection_results
 

@@ -75,13 +75,21 @@ def run_projection_job(job: dict[str, Any]) -> dict[str, Any]:
 
     method = job.get("projection_method", "PCA")
     checkpoint_step = int(job["checkpoint_step"])
+    start_id = int(job.get("start_id", 0))
     env_name = _process_env_name(job["env_id"])
-    projection_hash = f"{env_name}_{job['experiment_id']}_{checkpoint_step}_{method}"
-    projection_file = os.path.join("data", "saved_projections", f"{projection_hash}.json")
-    from rlhfblender.utils import process_env_name as data_env_name
+    from rlhfblender.utils.benchmark_paths import build_projection_hash, get_benchmark_dir
 
-    data_env = data_env_name(job["env_id"])
-    episode_path = os.path.join("data", "episodes", data_env, f"{data_env}_{job['experiment_id']}_{checkpoint_step}")
+    projection_hash = build_projection_hash(env_name, job["experiment_id"], checkpoint_step, method, start_id)
+    projection_file = os.path.join("data", "saved_projections", f"{projection_hash}.json")
+    episode_path = str(
+        get_benchmark_dir(
+            category="episodes",
+            env_name=job["env_id"],
+            benchmark_id=job["experiment_id"],
+            checkpoint_step=checkpoint_step,
+            start_id=start_id,
+        )
+    )
 
     # ---- 1. Projection + inverse projection grid -------------------------------------------
     t0 = time.time()
@@ -108,6 +116,7 @@ def run_projection_job(job: dict[str, Any]) -> dict[str, Any]:
                 compute_inverse=True,
                 inverse_options=inverse_options,
                 joint_projection_path=job.get("joint_projection_path"),
+                start_id=start_id,
             )
         finally:
             await gp.database.disconnect()

@@ -4,12 +4,17 @@ A sampler for episodes for HITL experiments
 
 import os
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 
 from rlhfblender.data_models.global_models import Environment, EpisodeID, Experiment
 from rlhfblender.logger import Logger
 from rlhfblender.utils import process_env_name
+from rlhfblender.utils.benchmark_paths import (
+    list_available_episodes,
+    load_start_states_metadata,
+)
 
 
 class SamplerType(Enum):
@@ -55,13 +60,101 @@ class Sampler:
         self.episode_pointer = 0
 
         if experiment is not None and env is not None:
-            self.set_sampler(experiment, env)
+            self.set_sampler(experiment, env, self.logger)
+
+    def _resolve_data_root(self) -> Path:
+        saved_path = Path(self.saved_episode_dir)
+        if saved_path.name in {"renders", "episodes", "text_trajectories"}:
+            return saved_path.parent
+        return saved_path
+
+    def _collect_episodes_for_checkpoint(self, env_id: str, checkpoint: int | str) -> list[EpisodeID]:
+        data_root = self._resolve_data_root()
+        benchmark_type = "random" if getattr(self.experiment, "framework", "") == "random" else "trained"
+        collected: list[EpisodeID] = []
+
+        start_meta = load_start_states_metadata(
+            env_name=env_id,
+            benchmark_id=self.experiment.id,
+            checkpoint_step=checkpoint,
+            data_root=data_root,
+        )
+        for meta in start_meta:
+            sid = int(meta.get("start_id", 0))
+            slabel = str(meta.get("label") or meta.get("short_label") or f"Start {sid + 1}")
+            ep_nums = list_available_episodes(
+                env_name=env_id,
+                benchmark_id=self.experiment.id,
+                checkpoint_step=checkpoint,
+                start_id=sid,
+                data_root=data_root,
+            )
+            for ep_num in ep_nums:
+                collected.append(
+                    EpisodeID(
+                        benchmark_id=self.experiment.id,
+                        benchmark_type=benchmark_type,
+                        env_name=env_id,
+                        checkpoint_step=int(checkpoint),
+                        start_id=sid,
+                        episode_num=int(ep_num),
+                        start_label=slabel,
+                    )
+                )
+
+        if collected:
+            return collected
+
+        # Fallback for custom `saved_episode_dir` roots that store `<env>/<env>_<id>_<cp>` directly
+        env_clean = process_env_name(env_id)
+        cp_path = Path(self.saved_episode_dir) / env_clean / f"{env_clean}_{self.experiment.id}_{checkpoint}"
+        if not cp_path.is_dir():
+            return []
+
+        start_dirs = sorted(
+            d for d in cp_path.iterdir() if d.is_dir() and d.name.startswith("start_") and d.name[6:].isdigit()
+        )
+        if start_dirs:
+            for sdir in start_dirs:
+                sid = int(sdir.name[6:])
+                for child in sorted(sdir.iterdir()):
+                    if child.is_file() and child.suffix in {".mp4", ".npz"}:
+                        stem = child.stem.replace("benchmark_", "")
+                        if stem.isdigit():
+                            collected.append(
+                                EpisodeID(
+                                    benchmark_id=self.experiment.id,
+                                    benchmark_type=benchmark_type,
+                                    env_name=env_id,
+                                    checkpoint_step=int(checkpoint),
+                                    start_id=sid,
+                                    episode_num=int(stem),
+                                    start_label=f"Start {sid + 1}",
+                                )
+                            )
+        else:
+            for child in sorted(cp_path.iterdir()):
+                if child.is_file() and child.suffix in {".mp4", ".npz"}:
+                    stem = child.stem.replace("benchmark_", "")
+                    if stem.isdigit():
+                        collected.append(
+                            EpisodeID(
+                                benchmark_id=self.experiment.id,
+                                benchmark_type=benchmark_type,
+                                env_name=env_id,
+                                checkpoint_step=int(checkpoint),
+                                start_id=0,
+                                episode_num=int(stem),
+                                start_label="Start 1",
+                            )
+                        )
+        return collected
 
     def set_sampler(
         self,
         experiment: Experiment,
         env: Environment,
-        logger: Logger,
+        logger: Logger | None = None,
         sampling_strategy: str = "sequential",
     ) -> None:
         """
@@ -80,26 +173,12 @@ class Sampler:
         # Generation stores artifacts by Gym ID; env_name is only a display label.
         env_id = env.registration_id or env.env_name
         for checkpoint in self.exp_checkpoint_list:
-            cp_path = os.path.join(
-                self.saved_episode_dir,
-                process_env_name(env_id),
-                process_env_name(env_id) + "_" + str(self.experiment.id) + "_" + str(checkpoint),
-            )
-            if not os.path.exists(cp_path):
-                continue
-            for file in os.listdir(cp_path):
-                if file.endswith(".mp4"):
-                    episode_info = EpisodeID(
-                        benchmark_id=self.experiment.id,
-                        benchmark_type="trained",
-                        env_name=env_id,
-                        checkpoint_step=checkpoint,
-                        episode_num=file.split(".")[0],
-                    )
+            self.episode_buffer.extend(self._collect_episodes_for_checkpoint(env_id, checkpoint))
 
-                    self.episode_buffer.append(episode_info)
-
-        self.episode_buffer = sorted(self.episode_buffer, key=lambda x: (x.checkpoint_step, x.episode_num))
+        self.episode_buffer = sorted(
+            self.episode_buffer,
+            key=lambda x: (x.checkpoint_step, x.start_id, x.episode_num),
+        )
 
         self.episode_count = len(self.episode_buffer)
         if self.episode_count > self.max_episode_count:
@@ -132,25 +211,11 @@ class Sampler:
 
             # get the new episodes from the new checkpoint(s)
             for checkpoint in new_checkpoints:
-                cp_path = os.path.join(
-                    self.saved_episode_dir,
-                    process_env_name(env_id),
-                    process_env_name(env_id) + "_" + str(self.experiment.id) + "_" + str(checkpoint),
-                )
-                if not os.path.exists(cp_path):
-                    continue
-                for file in os.listdir(cp_path):
-                    if file.endswith(".mp4"):
-                        episode_info = EpisodeID(
-                            benchmark_id=self.experiment.id,
-                            benchmark_type="trained",
-                            env_name=env_id,
-                            checkpoint_step=checkpoint,
-                            episode_num=file.split(".")[0],
-                        )
-
-                        self.episode_buffer.append(episode_info)
-            self.episode_buffer = sorted(self.episode_buffer, key=lambda x: (x.checkpoint_step, x.episode_num))
+                self.episode_buffer.extend(self._collect_episodes_for_checkpoint(env_id, checkpoint))
+            self.episode_buffer = sorted(
+                self.episode_buffer,
+                key=lambda x: (x.checkpoint_step, x.start_id, x.episode_num),
+            )
             self.episode_count = len(self.episode_buffer)
             if self.episode_count > self.max_episode_count:
                 self.episode_buffer = self.episode_buffer[: self.max_episode_count]

@@ -1,4 +1,5 @@
 import os
+import shutil
 import time
 from collections import Counter
 from copy import deepcopy
@@ -17,6 +18,13 @@ import rlhfblender.data_handling.database_handler as db_handler
 from rlhfblender.data_collection.episode_recorder import EpisodeRecorder
 from rlhfblender.data_models.global_models import Environment, Experiment, Project
 from rlhfblender.utils import process_env_name
+from rlhfblender.utils.benchmark_paths import (
+    get_benchmark_dir,
+    normalize_start_id,
+    resolve_artifact_path,
+    resolve_initial_state_path,
+    save_start_states_metadata,
+)
 from rlhfblender.utils.read_sb3_configs import read_sb3_configs
 
 # Initialize database
@@ -684,28 +692,121 @@ async def register_experiment(
     await add_to_project(project=project, env=env_id, exp=exp_name)
 
 
-async def run_benchmark(requests: list[dict]) -> list[str]:
-    """Run benchmarks and generate data."""
-    benchmarked_experiments = []
+_DASH_DEFAULT_SCENARIOS: list[tuple[str, str]] = [
+    ("rough_road", "Rough Road"),
+    ("one_car_overtake", "One-Car Overtake"),
+    ("two_car_overtake", "Two-Car Overtake"),
+    ("dodging_a_speeder", "Dodging a Speeder"),
+    ("merging_into_slower_traffic", "Merging Traffic"),
+    ("negotiating_crosswalks", "Crosswalks"),
+]
+
+
+def _build_start_specs_for_run(benchmark_run: dict[str, Any], env_id: str) -> list[dict[str, Any]]:
+    """Build ordered starting-position descriptors `0 .. K-1` for a benchmark run."""
+    explicit_specs = benchmark_run.get("start_state_specs")
+    if isinstance(explicit_specs, list) and explicit_specs:
+        out = []
+        for idx, spec in enumerate(explicit_specs):
+            item = dict(spec) if isinstance(spec, dict) else {}
+            sid = normalize_start_id(item.get("start_id", idx))
+            item["start_id"] = sid
+            item.setdefault("short_label", f"Start {sid + 1}")
+            item.setdefault("label", item["short_label"])
+            out.append(item)
+        return out
+
+    if "start_id" in benchmark_run and benchmark_run.get("num_start_states") is None:
+        sid = normalize_start_id(benchmark_run.get("start_id", 0))
+        return [
+            {
+                "start_id": sid,
+                "short_label": f"Start {sid + 1}",
+                "label": str(benchmark_run.get("start_label") or f"Start {sid + 1}"),
+                "seed": benchmark_run.get("seed", 100 + sid * 137),
+                "reset_options": benchmark_run.get("reset_options"),
+            }
+        ]
+
+    num_starts = max(1, int(benchmark_run.get("num_start_states", 1) or 1))
+    seeds = benchmark_run.get("start_state_seeds") or []
+    from rlhfblender.data_collection.llm_text_trajectory_env import DEFAULT_TRAJECTORY_BANK, is_text_environment_id
+
+    specs: list[dict[str, Any]] = []
+    for sid in range(num_starts):
+        seed_val = int(seeds[sid]) if sid < len(seeds) else (100 + sid * 137)
+        if is_text_environment_id(env_id):
+            bank_entry = DEFAULT_TRAJECTORY_BANK[sid % len(DEFAULT_TRAJECTORY_BANK)]
+            task_title = str(bank_entry.get("id", f"prompt_{sid + 1}")).replace("_", " ").title()
+            domain = str(bank_entry.get("domain", ""))
+            short_label = f"Prompt {sid + 1}"
+            specs.append(
+                {
+                    "start_id": sid,
+                    "short_label": short_label,
+                    "subtitle": task_title,
+                    "domain": domain,
+                    "prompt": str(bank_entry.get("prompt", "")),
+                    "label": f"{short_label}: {task_title}",
+                    "seed": seed_val,
+                    "reset_options": {"task_index": sid},
+                }
+            )
+        elif "dash-driving" in env_id.lower():
+            scen_key, scen_title = _DASH_DEFAULT_SCENARIOS[sid % len(_DASH_DEFAULT_SCENARIOS)]
+            short_label = f"Start {sid + 1}"
+            specs.append(
+                {
+                    "start_id": sid,
+                    "short_label": short_label,
+                    "subtitle": scen_title,
+                    "scenario_name": scen_key,
+                    "label": f"{short_label}: {scen_title}",
+                    "seed": seed_val,
+                    "reset_options": {"scenarioName": scen_key, "startMode": "manual", "clearRecording": True},
+                }
+            )
+        else:
+            short_label = f"Start {sid + 1}"
+            specs.append(
+                {
+                    "start_id": sid,
+                    "short_label": short_label,
+                    "subtitle": "",
+                    "label": short_label,
+                    "seed": seed_val,
+                    "reset_options": None,
+                }
+            )
+    return specs
+
+
+async def run_benchmark(requests: list[dict]) -> list[tuple[dict[str, Any], int, list[dict[str, Any]]]]:
+    """Run benchmarks across checkpoints and starting positions."""
+    completed_runs: list[tuple[dict[str, Any], int, list[dict[str, Any]]]] = []
     latest_reward_models_by_exp: dict[str, str] = {}
     for benchmark_run in requests:
+        env_key = benchmark_run.get("env") or benchmark_run.get("env_id") or ""
+        benchmark_run["env"] = env_key
+        exp_key = benchmark_run.get("exp", "")
+        checkpoint_step = benchmark_run.get("checkpoint_step", -1)
+
         # Check if experiment exists
-        if benchmark_run["exp"] != "" and await db_handler.check_if_exists(
-            database, Experiment, key=benchmark_run["exp"], key_column="exp_name"
+        if exp_key != "" and await db_handler.check_if_exists(
+            database, Experiment, key=exp_key, key_column="exp_name"
         ):
             exp: Experiment = await db_handler.get_single_entry(
-                database, Experiment, key=benchmark_run["exp"], key_column="exp_name"
+                database, Experiment, key=exp_key, key_column="exp_name"
             )
             database_env = await db_handler.get_single_entry(
                 database, Environment, key=exp.env_id, key_column="registration_id"
             )
-            benchmark_run["env"] = exp.env_id if "env" not in benchmark_run else benchmark_run["env"]
+            benchmark_run["env"] = exp.env_id if not benchmark_run.get("env") else benchmark_run["env"]
         else:
             # Register experiment and environment if necessary
             if not await db_handler.check_if_exists(
                 database, Environment, key=benchmark_run["env"], key_column="registration_id"
             ):
-                # We lazily register the environment if it is not registered yet, this is only done once
                 await register_env(env_id=benchmark_run["env"], project=benchmark_run.get("project", "RLHF-Blender"))
             database_env = await db_handler.get_single_entry(
                 database, Environment, key=benchmark_run["env"], key_column="registration_id"
@@ -715,20 +816,19 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
             await register_experiment(
                 exp_name=exp_name,
                 env_id=benchmark_run["env"],
-                path=benchmark_run["path"],
+                path=benchmark_run.get("path", ""),
                 algorithm=benchmark_run.get("algorithm", None),
                 framework=benchmark_run.get("framework", "random"),
                 env_kwargs=benchmark_run.get("env_kwargs", {}),
                 project=benchmark_run.get("project", "RLHF-Blender"),
                 environment_config=benchmark_run.get("environment_config"),
             )
-            exp: Experiment = await db_handler.get_single_entry(database, Experiment, key=exp_name, key_column="exp_name")
+            exp = await db_handler.get_single_entry(database, Experiment, key=exp_name, key_column="exp_name")
 
         # Add the current checkpoint to the experiment
-        existing_checkpoints = exp.checkpoint_list if exp.checkpoint_list else []
-        if benchmark_run["checkpoint_step"] not in existing_checkpoints:
-            existing_checkpoints.append(benchmark_run["checkpoint_step"])
-            # sort the checkpoints
+        existing_checkpoints = list(exp.checkpoint_list) if exp.checkpoint_list else []
+        if str(checkpoint_step) not in [str(c) for c in existing_checkpoints]:
+            existing_checkpoints.append(str(checkpoint_step))
             existing_checkpoints.sort(key=lambda x: int(x))
             exp.checkpoint_list = existing_checkpoints
             await db_handler.update_entry(
@@ -738,10 +838,10 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
                 data={"checkpoint_list": existing_checkpoints},
             )
 
-        norm_env_path = _resolve_norm_env_path(model_path=benchmark_run["path"], env_id=exp.env_id)
+        norm_env_path = _resolve_norm_env_path(model_path=benchmark_run.get("path", ""), env_id=exp.env_id)
         benchmark_env_config = _resolve_benchmark_environment_config(
             exp=exp,
-            model_path=benchmark_run["path"],
+            model_path=benchmark_run.get("path", ""),
             norm_env_path=norm_env_path,
         )
 
@@ -751,7 +851,7 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
                 environment_config=benchmark_env_config,
                 n_envs=1,
                 norm_env_path=norm_env_path,
-                checkpoint_step=benchmark_run["checkpoint_step"],
+                checkpoint_step=checkpoint_step,
                 additional_packages=database_env.additional_gym_packages,
                 gym_entry_point=database_env.gym_entry_point,
             )
@@ -760,7 +860,7 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
         )
 
         framework = exp.framework
-        if benchmark_run["benchmark_type"] == "random":
+        if benchmark_run.get("benchmark_type") == "random":
             framework = "Random"
 
         agent = framework_selector.get_agent(framework=framework)(
@@ -769,40 +869,114 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
             exp=exp,
             env=benchmark_env,
             device="auto",
-            checkpoint_step=benchmark_run["checkpoint_step"],
+            checkpoint_step=checkpoint_step,
         )
 
-        save_file_name = os.path.join(
-            process_env_name(exp.env_id), f"{process_env_name(exp.env_id)}_{exp.id}_{benchmark_run['checkpoint_step']}"
-        )
+        from rlhfblender.data_collection.llm_text_trajectory_env import is_text_environment_id
 
-        # Create persistent initial state path if consistent start state is enabled
-        persistent_state_path = None
-        if benchmark_run.get("consistent_start_state", False):
-            persistent_state_path = os.path.join(
-                "data", "initial_states", f"{process_env_name(exp.env_id)}_{exp.id}_initial_state.pkl"
+        is_text_env = is_text_environment_id(exp.env_id)
+        start_specs = _build_start_specs_for_run(benchmark_run, exp.env_id)
+        use_consistent_start = bool(benchmark_run.get("consistent_start_state", True)) or len(start_specs) > 1
+        force_overwrite = bool(benchmark_run.get("force_overwrite", False))
+
+        recorded_specs: list[dict[str, Any]] = []
+        for spec in start_specs:
+            sid = normalize_start_id(spec.get("start_id", 0))
+            ep_dir = get_benchmark_dir(
+                category="episodes",
+                env_name=exp.env_id,
+                benchmark_id=exp.id,
+                checkpoint_step=checkpoint_step,
+                start_id=sid,
+                data_root=DATA_ROOT_DIR,
+                for_write=True,
+            )
+            st_dir = get_benchmark_dir(
+                category="env_states",
+                env_name=exp.env_id,
+                benchmark_id=exp.id,
+                checkpoint_step=checkpoint_step,
+                start_id=sid,
+                data_root=DATA_ROOT_DIR,
+                for_write=True,
+            )
+            if not force_overwrite and ep_dir.is_dir() and any(ep_dir.glob("benchmark_*.npz")) and st_dir.is_dir() and any(st_dir.glob("env_states_*.npy")):
+                print(
+                    f"[INFO] Skipping {exp.env_id} exp={exp.id} ckpt={checkpoint_step} start_{sid}: "
+                    "rollouts already exist."
+                )
+                continue
+
+            if force_overwrite:
+                for cat in ("episodes", "rewards", "uncertainty", "renders", "thumbnails", "env_states", "text_trajectories"):
+                    cat_dir = get_benchmark_dir(
+                        category=cat,
+                        env_name=exp.env_id,
+                        benchmark_id=exp.id,
+                        checkpoint_step=checkpoint_step,
+                        start_id=sid,
+                        data_root=DATA_ROOT_DIR,
+                        for_write=True,
+                    )
+                    if cat_dir.is_dir():
+                        shutil.rmtree(cat_dir, ignore_errors=True)
+
+            save_file_stem = os.path.join(
+                process_env_name(exp.env_id),
+                f"{process_env_name(exp.env_id)}_{exp.id}_{checkpoint_step}_start_{sid}",
+            )
+            persistent_state_path = (
+                str(
+                    resolve_initial_state_path(
+                        env_name=exp.env_id,
+                        benchmark_id=exp.id,
+                        start_id=sid,
+                        data_root=DATA_ROOT_DIR,
+                        for_write=True,
+                    )
+                )
+                if use_consistent_start
+                else None
             )
 
-        # Create an instance of EpisodeRecorder with the required parameters
-        recorder = EpisodeRecorder(
-            agent=agent,
-            env=benchmark_env,
-            n_eval_episodes=benchmark_run["n_episodes"],
-            max_steps=benchmark_run.get("max_steps", int(2e4)),
-            save_path=os.path.join("data", "saved_benchmarks", save_file_name),
-            overwrite=True,
-            render=True,
-            deterministic=False,
-            reset_to_initial_state=True,
-            persistent_initial_state_path=persistent_state_path,
-        )
+            recorder = EpisodeRecorder(
+                agent=agent,
+                env=benchmark_env,
+                n_eval_episodes=int(benchmark_run.get("n_episodes", 8)),
+                max_steps=benchmark_run.get("max_steps", int(2e4)),
+                save_path=os.path.join(DATA_ROOT_DIR, BENCHMARK_DIR, save_file_stem),
+                overwrite=True,
+                render=not is_text_env,
+                deterministic=False,
+                reset_to_initial_state=use_consistent_start,
+                persistent_initial_state_path=persistent_state_path,
+                initial_seed=spec.get("seed"),
+                reset_options=spec.get("reset_options"),
+            )
+            recorder.record_episodes()
 
-        # Call the record_episodes method to start recording
-        recorder.record_episodes()
+            enriched_spec = dict(spec)
+            if isinstance(getattr(recorder, "initial_info", None), dict) and recorder.initial_info:
+                init_info = recorder.initial_info
+                if not enriched_spec.get("subtitle") and init_info.get("task_id"):
+                    enriched_spec["subtitle"] = str(init_info["task_id"]).replace("_", " ").title()
+                if init_info.get("domain") and not enriched_spec.get("domain"):
+                    enriched_spec["domain"] = str(init_info["domain"])
+            enriched_spec["episode_count"] = int(benchmark_run.get("n_episodes", 8))
+            recorded_specs.append(enriched_spec)
+
+        if start_specs:
+            save_start_states_metadata(
+                env_name=exp.env_id,
+                benchmark_id=exp.id,
+                start_states=recorded_specs if len(recorded_specs) == len(start_specs) else start_specs,
+                rollouts_per_start=int(benchmark_run.get("n_episodes", 8)),
+                data_root=DATA_ROOT_DIR,
+            )
 
         should_train_reward_model = (
             benchmark_run.get("train_reward_model", False)
-            and benchmark_run["benchmark_type"] != "random"
+            and benchmark_run.get("benchmark_type") != "random"
             and int(benchmark_run.get("reward_model_trajectories", 0)) > 0
         )
 
@@ -811,9 +985,9 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
             warm_start_path = latest_reward_models_by_exp.get(reward_exp_key)
             reward_sample_name = os.path.join(
                 process_env_name(exp.env_id),
-                f"{process_env_name(exp.env_id)}_{exp.id}_{benchmark_run['checkpoint_step']}_reward_samples_tmp",
+                f"{process_env_name(exp.env_id)}_{exp.id}_{checkpoint_step}_reward_samples_tmp",
             )
-            reward_sample_path = os.path.join("data", "saved_benchmarks", reward_sample_name)
+            reward_sample_path = os.path.join(DATA_ROOT_DIR, BENCHMARK_DIR, reward_sample_name)
 
             reward_recorder = EpisodeRecorder(
                 agent=agent,
@@ -833,7 +1007,7 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
             try:
                 print(
                     f"[INFO] Sampling {benchmark_run.get('reward_model_trajectories', 100)} trajectories "
-                    f"for supervised reward training at checkpoint {benchmark_run['checkpoint_step']}."
+                    f"for supervised reward training at checkpoint {checkpoint_step}."
                 )
                 reward_recorder.record_episodes()
                 reward_npz = np.load(reward_npz_path, allow_pickle=True)
@@ -851,7 +1025,7 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
                     action_space=benchmark_env.action_space,
                     env_id=exp.env_id,
                     exp_name=benchmark_run.get("exp", ""),
-                    checkpoint_step=str(benchmark_run["checkpoint_step"]),
+                    checkpoint_step=str(checkpoint_step),
                     save_dir=str(benchmark_run.get("reward_model_save_dir", "multi-type-feedback/reward_models/checkpoints")),
                     warm_start_checkpoint=warm_start_path,
                     max_epochs=int(benchmark_run.get("reward_model_max_epochs", 100)),
@@ -865,7 +1039,7 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
             except Exception as reward_model_error:
                 print(
                     f"[WARN] Reward model training failed for checkpoint "
-                    f"{benchmark_run['checkpoint_step']}: {reward_model_error}"
+                    f"{checkpoint_step}: {reward_model_error}"
                 )
             finally:
                 if reward_npz is not None:
@@ -876,15 +1050,15 @@ async def run_benchmark(requests: list[dict]) -> list[str]:
             if trained_model_path:
                 latest_reward_models_by_exp[reward_exp_key] = trained_model_path
 
-        # Register benchmarked experiment
-        benchmarked_experiments.append(exp.id)
+        if recorded_specs:
+            completed_runs.append((benchmark_run, exp.id, recorded_specs))
 
         if isinstance(benchmark_env, VecEnv):
             benchmark_env.close()
         elif hasattr(benchmark_env, "close"):
             benchmark_env.close()
 
-    return benchmarked_experiments
+    return completed_runs
 
 
 def split_data(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -899,8 +1073,19 @@ def split_data(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     return episodes
 
 
-def encode_video(renders: np.ndarray, path: str, fps: int = 24) -> None:
+def _adaptive_video_fps(num_frames: int, default_fps: int = 24) -> int:
+    """Keep 1-frame-per-step alignment while ensuring short text/tactical episodes play at readable speed."""
+    if num_frames <= 10:
+        return 1
+    if num_frames <= 45:
+        return 8
+    return default_fps
+
+
+def encode_video(renders: np.ndarray, path: str, fps: int | None = None) -> None:
     """Encodes renders into a .mp4 video and saves it at path."""
+    if fps is None:
+        fps = _adaptive_video_fps(len(renders))
     # Create video in H264 format
     try:
         out = cv2.VideoWriter(
@@ -928,161 +1113,143 @@ def encode_video(renders: np.ndarray, path: str, fps: int = 24) -> None:
 
 
 async def generate_data(benchmark_dicts: list[dict]):
-    """Main async method to generate data."""
-    requests = []
-    skipped = 0
-    for item in benchmark_dicts:
-        benchmark_run = item
-        save_file_name = os.path.join(
-            f"{benchmark_run['env']}_{benchmark_run['benchmark_type']}_{benchmark_run['exp']}_{benchmark_run['checkpoint_step']}"
-        )
+    """Main async method to generate benchmark rollouts across checkpoints and starting positions."""
+    if not benchmark_dicts:
+        return
+    print(f"Running processing for {len(benchmark_dicts)} benchmark checkpoint configurations.")
+    completed_runs = await run_benchmark(benchmark_dicts)
+    if completed_runs:
+        print(f"Processing benchmark artifacts for {len(completed_runs)} checkpoint runs.")
+        await _process_benchmark_data(completed_runs)
 
-        # Skip processing if data already exists
-        episode_dir = Path(DATA_ROOT_DIR) / "episodes" / os.path.splitext(save_file_name)[0]
-        env_states_dir = Path(DATA_ROOT_DIR) / "env_states" / os.path.splitext(save_file_name)[0]
-        has_episode_dir = episode_dir.is_dir()
-        has_env_states = env_states_dir.is_dir() and any(env_states_dir.glob("env_states_*.npy"))
 
-        if has_episode_dir and has_env_states:
-            skipped += 1
-            continue
-        if has_episode_dir and not has_env_states:
-            print(
-                "[INFO] Existing episode data found without env_states. "
-                f"Regenerating benchmark for {save_file_name}."
-            )
-
-        # Otherwise, run the benchmark
-        requests.append(benchmark_run)
-
-    print(
-        f"Skipped pre-processing for {skipped} benchmarks because data already exists. Remove data to trigger re-processing."
+async def _process_benchmark_data(completed_runs: list[tuple[dict[str, Any], int, list[dict[str, Any]]]]):
+    """Process saved `.npz` recordings into per-start-state episodes, videos, thumbnails, rewards, and text JSONs."""
+    from rlhfblender.data_collection.llm_text_trajectory_env import (
+        build_text_trajectory_payload,
+        is_text_environment_id,
+        save_text_trajectory_json,
     )
-    if len(requests) > 0:
-        print(f"Running processing for {len(requests)} benchmarks.")
 
-    benchmarked_experiments = await run_benchmark(requests)
+    for benchmark_run, exp_id, recorded_specs in completed_runs:
+        env_id = benchmark_run.get("env") or benchmark_run.get("env_id") or ""
+        env_clean = process_env_name(env_id)
+        checkpoint_step = benchmark_run.get("checkpoint_step", -1)
+        target_rollouts = int(benchmark_run.get("n_episodes", 8))
+        is_text_env = is_text_environment_id(env_id)
 
-    if len(benchmarked_experiments) > 0:
-        print(f"Processing benchmark data for {len(benchmarked_experiments)} experiments.")
-        await _process_benchmark_data(requests, benchmarked_experiments)
+        for spec in recorded_specs:
+            sid = normalize_start_id(spec.get("start_id", 0))
+            raw_npz_path = Path(DATA_ROOT_DIR) / BENCHMARK_DIR / env_clean / f"{env_clean}_{exp_id}_{checkpoint_step}_start_{sid}.npz"
+            if not raw_npz_path.is_file():
+                continue
 
+            with np.load(raw_npz_path, allow_pickle=True) as data:
+                episode_data = split_data(dict(data))
 
-async def _process_benchmark_data(requests: list[dict], benchmarked_experiments: list[str]):
-    """Process the benchmark data and create videos, thumbnails, and rewards."""
-
-    # Now create the video/thumbnail/reward data etc.
-    for benchmark_run, exp_id in zip(requests, benchmarked_experiments, strict=False):
-        # Path to benchmark file
-        save_file_name = os.path.join(
-            process_env_name(benchmark_run["env"]),
-            f"{process_env_name(benchmark_run['env'])}_{exp_id}_{benchmark_run['checkpoint_step']}.npz",
-        )
-        data = np.load(f"{DATA_ROOT_DIR}/{BENCHMARK_DIR}/{save_file_name}", allow_pickle=True)
-        episode_data = split_data(data)
-
-        for episode_idx, _ in enumerate(episode_data["dones"]):
-            dir_name = f"data/episodes/{os.path.splitext(save_file_name)[0]}"
-            save_episode = {}
-            for name, _ in episode_data.items():
-                if name == "additional_metrics" or name == "renders" or name == "env_states":
+            dones_splits = episode_data.get("dones", [])
+            valid_indices: list[int] = []
+            for raw_idx, done_chunk in enumerate(dones_splits):
+                flat_done = np.asarray(done_chunk).reshape(-1)
+                obs_chunk = np.asarray(episode_data["obs"][raw_idx]) if raw_idx < len(episode_data.get("obs", [])) else np.array([])
+                if flat_done.size == 0 or obs_chunk.size == 0:
                     continue
-                save_episode[name] = episode_data[name][episode_idx]
-            os.makedirs(dir_name, exist_ok=True)
-            np.savez(f"{dir_name}/benchmark_{episode_idx}.npz", **save_episode)
-            os.makedirs(
-                f"data/rewards/{os.path.splitext(save_file_name)[0]}",
-                exist_ok=True,
-            )
-            np.save(
-                f"data/rewards/{os.path.splitext(save_file_name)[0]}/rewards_{episode_idx}.npy",
-                np.array([rew for rew in episode_data["rewards"][episode_idx]]),
-            )
+                if bool(flat_done[-1]):
+                    valid_indices.append(raw_idx)
+                if len(valid_indices) >= target_rollouts:
+                    break
 
-            # Save env_states if they exist
-            if "env_states" in episode_data and episode_data["env_states"] is not None:
-                os.makedirs(
-                    f"data/env_states/{os.path.splitext(save_file_name)[0]}",
-                    exist_ok=True,
-                )
+            ep_dir = get_benchmark_dir("episodes", env_id, exp_id, checkpoint_step, sid, data_root=DATA_ROOT_DIR, for_write=True)
+            rew_dir = get_benchmark_dir("rewards", env_id, exp_id, checkpoint_step, sid, data_root=DATA_ROOT_DIR, for_write=True)
+            unc_dir = get_benchmark_dir("uncertainty", env_id, exp_id, checkpoint_step, sid, data_root=DATA_ROOT_DIR, for_write=True)
+            st_dir = get_benchmark_dir("env_states", env_id, exp_id, checkpoint_step, sid, data_root=DATA_ROOT_DIR, for_write=True)
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            rew_dir.mkdir(parents=True, exist_ok=True)
+
+            for out_idx, raw_idx in enumerate(valid_indices):
+                save_episode = {}
+                for name, values in episode_data.items():
+                    if name in {"additional_metrics", "renders", "env_states"}:
+                        continue
+                    if isinstance(values, list) and raw_idx < len(values):
+                        save_episode[name] = values[raw_idx]
+                    else:
+                        save_episode[name] = values
+                np.savez(ep_dir / f"benchmark_{out_idx}.npz", **save_episode)
                 np.save(
-                    f"data/env_states/{os.path.splitext(save_file_name)[0]}/env_states_{episode_idx}.npy",
-                    episode_data["env_states"][episode_idx],
+                    rew_dir / f"rewards_{out_idx}.npy",
+                    np.asarray([rew for rew in episode_data["rewards"][raw_idx]]),
                 )
 
-            if "uncertainty" in episode_data:
-                os.makedirs(
-                    f"data/uncertainty/{os.path.splitext(save_file_name)[0]}",
-                    exist_ok=True,
-                )
-                np.save(
-                    f"data/uncertainty/{os.path.splitext(save_file_name)[0]}/uncertainty_{episode_idx}.npy",
-                    np.array([unc for unc in episode_data["uncertainty"][episode_idx]]),
-                )
-            elif "infos" in episode_data:
-                os.makedirs(
-                    f"data/uncertainty/{os.path.splitext(save_file_name)[0]}",
-                    exist_ok=True,
-                )
-                np.save(
-                    f"data/uncertainty/{os.path.splitext(save_file_name)[0]}/uncertainty_{episode_idx}.npy",
-                    np.array([info.item()["entropy"] for info in episode_data["infos"][episode_idx]]),
-                )
+                if "env_states" in episode_data and episode_data["env_states"] is not None:
+                    st_dir.mkdir(parents=True, exist_ok=True)
+                    np.save(st_dir / f"env_states_{out_idx}.npy", episode_data["env_states"][raw_idx])
 
-        # Create video
-        for episode_idx, renders in enumerate(episode_data["renders"]):
-            dir_name = f"data/renders/{os.path.splitext(save_file_name)[0]}"
-            if not os.path.isdir(dir_name):
-                os.makedirs(dir_name)
-            encode_video(renders, f"{dir_name}/{episode_idx}")
+                if "uncertainty" in episode_data:
+                    unc_dir.mkdir(parents=True, exist_ok=True)
+                    np.save(
+                        unc_dir / f"uncertainty_{out_idx}.npy",
+                        np.asarray([unc for unc in episode_data["uncertainty"][raw_idx]]),
+                    )
+                elif "infos" in episode_data:
+                    infos_chunk = episode_data["infos"][raw_idx]
+                    entropies = []
+                    for info in infos_chunk:
+                        info_obj = info.item() if hasattr(info, "item") and not isinstance(info, dict) else info
+                        if isinstance(info_obj, dict) and "entropy" in info_obj:
+                            entropies.append(info_obj["entropy"])
+                    if len(entropies) == len(infos_chunk) and entropies:
+                        unc_dir.mkdir(parents=True, exist_ok=True)
+                        np.save(unc_dir / f"uncertainty_{out_idx}.npy", np.asarray(entropies))
 
-            dir_name = f"data/thumbnails/{os.path.splitext(save_file_name)[0]}"
-            if not os.path.isdir(dir_name):
-                os.makedirs(dir_name)
-
-            # Check if custom thumbnail creator exists
-            custom_thumbnail_creator = get_custom_thumbnail_creator(benchmark_run["env"])
-            if custom_thumbnail_creator is not None:
-                # Create custom thumbnail
-                save_image = custom_thumbnail_creator(
-                    benchmark_run["env"],
-                    episode_data["infos"][episode_idx][0].get("seed", None),
-                    episode_data["actions"][episode_idx],
+            if is_text_env:
+                text_dir = get_benchmark_dir(
+                    "text_trajectories", env_id, exp_id, checkpoint_step, sid, data_root=DATA_ROOT_DIR, for_write=True
                 )
+                text_dir.mkdir(parents=True, exist_ok=True)
+                for out_idx, raw_idx in enumerate(valid_indices):
+                    payload = build_text_trajectory_payload(
+                        env_name=env_clean,
+                        episode_num=out_idx,
+                        env_states=(
+                            episode_data["env_states"][raw_idx]
+                            if "env_states" in episode_data and episode_data["env_states"] is not None
+                            else None
+                        ),
+                        actions=episode_data["actions"][raw_idx],
+                        rewards=episode_data["rewards"][raw_idx],
+                        infos=episode_data["infos"][raw_idx] if "infos" in episode_data else None,
+                    )
+                    if payload is not None:
+                        save_text_trajectory_json(payload, text_dir / f"episode_{out_idx}.json")
             else:
-                if renders is not None and len(renders.shape) == 4 and renders.shape[0] > 1:
-                    save_image = renders[-2]  # Use the second-to-last frame of the episode
-                else:
-                    save_image = np.zeros((128, 128, 3), dtype=np.uint8)  # Placeholder image
-                # Save first frame of the episode
-            save_image = cv2.cvtColor(save_image, cv2.COLOR_RGB2BGR)
-            cv2.imwrite(f"{dir_name}/{episode_idx}.jpg", save_image)
+                renders_dir = get_benchmark_dir(
+                    "renders", env_id, exp_id, checkpoint_step, sid, data_root=DATA_ROOT_DIR, for_write=True
+                )
+                thumbs_dir = get_benchmark_dir(
+                    "thumbnails", env_id, exp_id, checkpoint_step, sid, data_root=DATA_ROOT_DIR, for_write=True
+                )
+                renders_dir.mkdir(parents=True, exist_ok=True)
+                thumbs_dir.mkdir(parents=True, exist_ok=True)
+                custom_thumbnail_creator = get_custom_thumbnail_creator(env_id)
 
-        # Delete original save file
-        os.remove(f"data/{BENCHMARK_DIR}/{save_file_name}")
+                for out_idx, raw_idx in enumerate(valid_indices):
+                    renders = episode_data["renders"][raw_idx] if "renders" in episode_data else None
+                    if renders is not None and hasattr(renders, "shape") and len(renders) > 0:
+                        encode_video(renders, str(renders_dir / str(out_idx)))
+                    if custom_thumbnail_creator is not None:
+                        save_image = custom_thumbnail_creator(
+                            env_id,
+                            episode_data["infos"][raw_idx][0].get("seed", None),
+                            episode_data["actions"][raw_idx],
+                        )
+                    elif renders is not None and len(renders.shape) == 4 and renders.shape[0] > 1:
+                        save_image = renders[-2]
+                    elif renders is not None and len(renders.shape) == 4 and renders.shape[0] == 1:
+                        save_image = renders[0]
+                    else:
+                        save_image = np.zeros((128, 128, 3), dtype=np.uint8)
+                    save_image = cv2.cvtColor(save_image, cv2.COLOR_RGB2BGR)
+                    cv2.imwrite(str(thumbs_dir / f"{out_idx}.jpg"), save_image)
 
-        # Delete the last episode if incomplete
-        episode_idx = len(episode_data["dones"]) - 1
-        episode_dir = f"data/episodes/{os.path.splitext(save_file_name)[0]}"
-        rewards_dir = f"data/rewards/{os.path.splitext(save_file_name)[0]}"
-        uncertainty_dir = f"data/uncertainty/{os.path.splitext(save_file_name)[0]}"
-        renders_dir = f"data/renders/{os.path.splitext(save_file_name)[0]}"
-        thumbnails_dir = f"data/thumbnails/{os.path.splitext(save_file_name)[0]}"
-        env_states_dir = f"data/env_states/{os.path.splitext(save_file_name)[0]}"
-
-        episode_file = f"{episode_dir}/benchmark_{episode_idx}.npz"
-        rewards_file = f"{rewards_dir}/rewards_{episode_idx}.npy"
-        uncertainty_file = f"{uncertainty_dir}/uncertainty_{episode_idx}.npy"
-        renders_file = f"{renders_dir}/{episode_idx}.mp4"
-        thumbnails_file = f"{thumbnails_dir}/{episode_idx}.jpg"
-        env_states_file = f"{env_states_dir}/env_states_{episode_idx}.npy"
-
-        print(f"Deleting last episode {episode_idx} if incomplete")
-        os.remove(episode_file)
-        os.remove(rewards_file)
-        if "infos" in episode_data:
-            os.remove(uncertainty_file)
-        os.remove(renders_file)
-        os.remove(thumbnails_file)
-        if os.path.isfile(env_states_file):
-            os.remove(env_states_file)
+            raw_npz_path.unlink(missing_ok=True)

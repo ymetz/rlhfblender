@@ -6,6 +6,7 @@ import numpy as np
 
 from rlhfblender.data_models.feedback_models import Segment, StandardizedFeedback, State, Target
 from rlhfblender.utils import process_env_name
+from rlhfblender.utils.benchmark_paths import resolve_artifact_path
 
 DATA_BASE_PATH = "data"  # Base path for data files
 
@@ -135,31 +136,27 @@ class FeedbackDatasetAdapter:
         comparison_types = grouped.get("ranking", []) + grouped.get("comparison", [])
         if comparison_types:
             data = empty_feedback_dict()
-            segment_map = {}
 
-            # Collect unique segments and create preference pairs
+            # Store each comparison's segments with per-comparison opt_gaps so a trajectory appearing in
+            # multiple comparisons never has its preference flipped by an earlier comparison's opt_gap.
             for fb in comparison_types:
-                # Map segments
-                for i, target in enumerate(fb.targets):
-                    seg_key = str(target.target_id)
-                    if seg_key not in segment_map and (segment := FeedbackDatasetAdapter._extract_segment(target)):
-                        segment_map[seg_key] = len(data["segments"])
-                        data["segments"].append(segment)
-                        pref_value = fb.content.preferences[i] if i < len(fb.content.preferences) else 0
-                        data["opt_gaps"].append(-float(pref_value))
-
-                # Create preference pairs
-                if (
-                    len(fb.targets) >= 2
-                    and len(fb.content.preferences) >= 2
-                    and all(str(fb.targets[j].target_id) in segment_map for j in range(2))
-                ):
-                    idx1, idx2 = segment_map[str(fb.targets[0].target_id)], segment_map[str(fb.targets[1].target_id)]
-                    # Put the preferred segment first (preferred_index = 0) to match FeedbackDataset & nll_loss
+                if len(fb.targets) >= 2 and len(fb.content.preferences) >= 2:
+                    seg0 = FeedbackDatasetAdapter._extract_segment(fb.targets[0])
+                    seg1 = FeedbackDatasetAdapter._extract_segment(fb.targets[1])
+                    if not seg0 or not seg1:
+                        continue
+                    # Place preferred segment first (preferred_index = 0) to match FeedbackDataset & nll_loss
                     if fb.content.preferences[0] >= fb.content.preferences[1]:
-                        data["preferences"].append([idx1, idx2, 0])
+                        win_seg, lose_seg = seg0, seg1
                     else:
-                        data["preferences"].append([idx2, idx1, 0])
+                        win_seg, lose_seg = seg1, seg0
+                    idx_win = len(data["segments"])
+                    data["segments"].append(win_seg)
+                    data["opt_gaps"].append(-1.0)
+                    idx_lose = len(data["segments"])
+                    data["segments"].append(lose_seg)
+                    data["opt_gaps"].append(0.0)
+                    data["preferences"].append([idx_win, idx_lose, 0])
 
             if data["segments"]:
                 feedback_by_type["comparative"] = data
@@ -330,15 +327,16 @@ class FeedbackDatasetAdapter:
 
         # Load episode data from files using reference information
         if target.env_name and target.benchmark_id >= 0 and target.checkpoint_step >= 0 and target.episode_num >= 0:
-            processed_env_name = process_env_name(target.env_name)
-
-            # Build episode path using the reference information
-            episode_path = os.path.join(
-                DATA_BASE_PATH,  # Updated path based on your directory structure
-                "episodes",
-                processed_env_name,
-                f"{processed_env_name}_{target.benchmark_id}_{target.checkpoint_step}",
-                f"benchmark_{target.episode_num}.npz",
+            episode_path = str(
+                resolve_artifact_path(
+                    category="episodes",
+                    env_name=target.env_name,
+                    benchmark_id=target.benchmark_id,
+                    checkpoint_step=target.checkpoint_step,
+                    episode_num=target.episode_num,
+                    start_id=getattr(target, "start_id", 0),
+                    data_root=DATA_BASE_PATH,
+                )
             )
 
             if os.path.exists(episode_path):

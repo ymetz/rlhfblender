@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from rlhfblender.data_handling.database_handler import get_single_entry
 
 # Import projection computation functions
-from rlhfblender.data_models.global_models import Experiment
+from rlhfblender.data_models.global_models import Environment, Experiment, _sanitize_for_pydantic
 from rlhfblender.projections.generate_projections import (
     EpisodeID,
     compute_projection,
@@ -27,6 +27,18 @@ from rlhfblender.projections.joint_projection_metadata import select_joint_proje
 # Import projection handlers
 from rlhfblender.projections.inverse_projection_handler import InverseProjectionHandler
 from rlhfblender.projections.inverse_state_projection_handler import InverseStateProjectionHandler
+from rlhfblender.projections.state_query_engine import (
+    evaluate_query_ast,
+    extract_checkpoint_query_context,
+    parse_natural_query,
+)
+from rlhfblender.utils.benchmark_paths import (
+    build_projection_hash,
+    legacy_projection_hash,
+    load_start_states_metadata,
+    normalize_start_id,
+    resolve_projection_cache_path,
+)
 
 # Initialize database
 database = Database(os.environ.get("RLHFBLENDER_DB_HOST", "sqlite:///rlhfblender.db"))
@@ -46,8 +58,25 @@ CACHE_DIR = Path("data/saved_projections")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _build_projection_hash(env_name: str, experiment_id: int, checkpoint_step: int, projection_method: str) -> str:
-    return f"{process_env_name(env_name)}_{experiment_id}_{checkpoint_step}_{projection_method}"
+def _build_projection_hash(
+    env_name: str,
+    experiment_id: int,
+    checkpoint_step: int,
+    projection_method: str,
+    start_id: int = 0,
+) -> str:
+    return build_projection_hash(env_name, experiment_id, checkpoint_step, projection_method, start_id)
+
+
+async def _load_action_space_info(env_id: str) -> dict[str, Any] | None:
+    """Fetch registered Environment.action_space_info for action glyph rendering."""
+    try:
+        db_env = await get_single_entry(database, Environment, env_id, key_column="registration_id")
+        if db_env is not None and isinstance(db_env.action_space_info, dict):
+            return _sanitize_for_pydantic(db_env.action_space_info)
+    except Exception as exc:
+        logger.debug("Could not load action_space_info for %s: %s", env_id, exc)
+    return None
 
 
 def _load_projection_trajectories(
@@ -55,11 +84,19 @@ def _load_projection_trajectories(
     experiment_id: int,
     checkpoint_step: int,
     projection_method: str,
+    start_id: int = 0,
 ) -> dict[str, Any] | None:
-    """Load cached projection trajectories for a checkpoint if available."""
+    """Load cached projection trajectories for a `(checkpoint, start_id)` if available."""
 
-    projection_hash = _build_projection_hash(env_name, experiment_id, checkpoint_step, projection_method)
-    projection_path = CACHE_DIR / f"{projection_hash}.npz"
+    projection_path = resolve_projection_cache_path(
+        CACHE_DIR,
+        env_name,
+        experiment_id,
+        checkpoint_step,
+        projection_method,
+        start_id,
+        suffix=".npz",
+    )
 
     if not projection_path.exists():
         logger.warning("Projection cache not found for %s", projection_path)
@@ -109,6 +146,7 @@ def _load_projection_trajectories(
         "episodes": ordered,
         "episode_count": len(ordered),
         "point_count": total_points,
+        "start_id": normalize_start_id(start_id),
     }
 
 
@@ -122,34 +160,29 @@ async def generate_projection(
     reproject: bool = False,
     use_one_d_projection: bool = False,
     append_time: bool = False,
+    start_id: int = 0,
     projection_props: dict[str, Any] = {},
 ):
     """
-    Compute projection for all episodes matching the given parameters.
-
-    Args:
-        benchmark_id: Benchmark ID
-        checkpoint_step: Checkpoint step
-        projection_method: Name of projection method to use
-        sequence_length: Sequence length for projection
-        step_range: Range of steps to include
-        reproject: Whether to reproject observations
-        use_one_d_projection: Whether to use 1D projection
-        append_time: Whether to append time information
-        projection_props: Additional projection properties
-
-    Returns:
-        Projection results
+    Compute projection for all rollouts matching `(benchmark_id, checkpoint_step, start_id)`.
     """
-    # exp from benchmark_id
+    sid = normalize_start_id(start_id)
     db_experiment = await get_single_entry(database, Experiment, benchmark_id)
     env_name = process_env_name(db_experiment.env_id)
+    action_space_info = await _load_action_space_info(db_experiment.env_id)
+    available_start_states = load_start_states_metadata(
+        db_experiment.env_id,
+        db_experiment.id,
+        checkpoint_step=checkpoint_step,
+    )
 
-    # Projection hash used for cache persistence.
-    projection_hash = f"{process_env_name(env_name)}_{db_experiment.id}_{checkpoint_step}_{projection_method}"
+    projection_hash = build_projection_hash(env_name, db_experiment.id, checkpoint_step, projection_method, sid)
+    if sid == 0 and not (CACHE_DIR / f"{projection_hash}.npz").exists():
+        legacy_hash = legacy_projection_hash(env_name, db_experiment.id, checkpoint_step, projection_method)
+        if (CACHE_DIR / f"{legacy_hash}.npz").exists():
+            projection_hash = legacy_hash
 
-    # Find available episodes
-    episode_nums = get_available_episodes(experiment=db_experiment, checkpoint_step=checkpoint_step)
+    episode_nums = get_available_episodes(experiment=db_experiment, checkpoint_step=checkpoint_step, start_id=sid)
 
     if not episode_nums:
         return {
@@ -163,42 +196,61 @@ async def generate_projection(
             "actions": [],
             "dones": [],
             "episode_indices": [],
+            "start_id": sid,
+            "available_start_states": available_start_states,
+            "action_space_info": action_space_info,
         }
 
-    # Create episode IDs
     episodes = [
         EpisodeID(
             env_name=env_name,
             benchmark_type="random" if db_experiment.framework == "random" else "trained",
             benchmark_id=benchmark_id,
             checkpoint_step=checkpoint_step,
+            start_id=sid,
             episode_num=episode_num,
         )
         for episode_num in episode_nums
     ]
 
-    # Load episode data
     episode_data = await load_episode_data(episodes)
+    from rlhfblender.data_collection.llm_text_trajectory_env import (
+        DEFAULT_TEXT_PROJECTION_NORMALIZATION,
+        build_compact_text_graph_metadata,
+        is_text_environment_id,
+    )
 
-    # Compute projection
-    # Try to locate a joint projection metadata to ensure coordinates are in the
-    # same global frame as any precomputed grid images
+    is_text_env = is_text_environment_id(db_experiment.env_id)
+    proj_norm_cfg = (db_experiment.environment_config or {}).get("projection_normalization")
+    if proj_norm_cfg is None and is_text_env:
+        proj_norm_cfg = DEFAULT_TEXT_PROJECTION_NORMALIZATION
+    if isinstance(proj_norm_cfg, dict) and proj_norm_cfg.get("enabled", True) and len(episode_data["obs"]) > 0:
+        from rlhfblender.utils.obs_normalization import StructuredObsNormalizer
+        from rlhfblender.utils.observations import numeric_observations
+
+        episode_data = {
+            **episode_data,
+            "obs": StructuredObsNormalizer(proj_norm_cfg).transform_batch(numeric_observations(episode_data["obs"])),
+        }
+
     joint_metadata_path = select_joint_projection_metadata(
         db_experiment.env_id,
         projection_method,
         experiment_id=db_experiment.id,
         checkpoint_step=checkpoint_step,
+        start_id=sid,
         prefer_obs_state=True,
     )
     if joint_metadata_path is not None:
         logger.info("Using joint projection metadata: %s", joint_metadata_path)
     else:
         logger.warning(
-            "No joint projection metadata found for env=%s exp=%s checkpoint=%s method=%s. "
+            "No joint projection metadata found for env=%s exp=%s checkpoint=%s start=%s method=%s. "
             "Projection may not align with existing global frame.",
             db_experiment.env_id,
             db_experiment.id,
             checkpoint_step,
+            sid,
             projection_method,
         )
 
@@ -214,6 +266,29 @@ async def generate_projection(
         projection_hash=projection_hash,
         joint_projection_path=str(joint_metadata_path) if joint_metadata_path else None,
     )
+    forward_projection["start_id"] = sid
+    forward_projection["available_start_states"] = available_start_states
+    forward_projection["action_space_info"] = action_space_info
+
+    if is_text_env:
+        from rlhfblender.routes.data import _load_or_build_text_trajectory
+
+        text_trajectories_meta: dict[str, Any] = {}
+        for episode_num in episode_nums:
+            try:
+                raw_payload = _load_or_build_text_trajectory(
+                    env_name=db_experiment.env_id,
+                    benchmark_id=benchmark_id,
+                    checkpoint_step=checkpoint_step,
+                    episode_num=episode_num,
+                    start_id=sid,
+                )
+                compact = build_compact_text_graph_metadata(raw_payload)
+                if compact is not None:
+                    text_trajectories_meta[str(episode_num)] = compact
+            except Exception as exc:
+                logger.debug("Could not load compact text trajectory for ep %s: %s", episode_num, exc)
+        forward_projection["text_trajectories"] = text_trajectories_meta
 
     return forward_projection
 
@@ -247,45 +322,41 @@ async def load_grid_projection_data(
     benchmark_id: int,
     checkpoint_step: int,
     projection_method: str = "UMAP",
+    start_id: int = 0,
     allow_missing: bool = False,
 ):
     """
-    Load pre-computed reward and uncertainty predictions for grid projections.
-
-    Args:
-        benchmark_id: Benchmark ID
-        checkpoint_step: Checkpoint step
-        projection_method: Name of projection method used
-        sequence_length: Sequence length for projection
-        step_range: Range of steps included
-        reproject: Whether reprojection was used
-        use_one_d_projection: Whether 1D projection was used
-        append_time: Whether time was appended
-
-    Returns:
-        Dictionary with prediction data for grid and original data points
+    Load pre-computed reward and uncertainty predictions for grid projections at `(benchmark_id, checkpoint_step, start_id)`.
     """
+    sid = normalize_start_id(start_id)
     try:
-        # Get experiment info
         db_experiment = await get_single_entry(database, Experiment, benchmark_id)
         env_name = process_env_name(db_experiment.env_id)
 
-        # Generate projection filename (same as in generate_projection)
-        projection_hash = f"{process_env_name(env_name)}_{db_experiment.id}_{checkpoint_step}_{projection_method}"
+        prediction_file = resolve_projection_cache_path(
+            CACHE_DIR,
+            env_name,
+            db_experiment.id,
+            checkpoint_step,
+            projection_method,
+            sid,
+            suffix="_inverse_predictions.json",
+        )
 
-        # First check for a file with the expected naming convention from our script
-        prediction_file = Path("data", "saved_projections", f"{projection_hash}_inverse_predictions.json")
-
-        # Check if prediction file exists
         if prediction_file.exists():
             with open(prediction_file) as f:
                 prediction_data = json.load(f)
 
-                # Attach episode-wise sequencing info from forward projection cache when available.
-                # This lets the frontend reconstruct trajectories even if the on-demand
-                # /generate_projection call returns an empty payload.
                 try:
-                    projection_cache_file = Path("data", "saved_projections", f"{projection_hash}.npz")
+                    projection_cache_file = resolve_projection_cache_path(
+                        CACHE_DIR,
+                        env_name,
+                        db_experiment.id,
+                        checkpoint_step,
+                        projection_method,
+                        sid,
+                        suffix=".npz",
+                    )
                     if projection_cache_file.exists():
                         with np.load(projection_cache_file, allow_pickle=True) as cached_projection:
                             if "episode_indices" in cached_projection:
@@ -297,12 +368,20 @@ async def load_grid_projection_data(
                 except Exception as enrich_error:
                     logger.warning("Failed to enrich grid projection data with episode indices: %s", enrich_error)
 
+                prediction_data["start_id"] = sid
+                prediction_data["available_start_states"] = load_start_states_metadata(
+                    db_experiment.env_id,
+                    db_experiment.id,
+                    checkpoint_step=checkpoint_step,
+                )
+                prediction_data["action_space_info"] = await _load_action_space_info(db_experiment.env_id)
                 return prediction_data
 
         else:
             if allow_missing:
                 return {
                     "available": False,
+                    "start_id": sid,
                     "grid_coordinates": [],
                     "grid_predictions": [],
                     "grid_uncertainties": [],
@@ -311,10 +390,9 @@ async def load_grid_projection_data(
                     "original_uncertainties": [],
                 }
 
-            # If we get here, no file was found
             raise HTTPException(
                 status_code=404,
-                detail=f"No prediction data found for benchmark_id={benchmark_id}, checkpoint_step={checkpoint_step}. "
+                detail=f"No prediction data found for benchmark_id={benchmark_id}, checkpoint_step={checkpoint_step}, start_id={sid}. "
                 f"Run predict_reward_and_uncertainty.py script first to generate predictions.",
             )
 
@@ -324,61 +402,81 @@ async def load_grid_projection_data(
         raise HTTPException(status_code=500, detail=f"Error loading grid projection data: {e!s}")
 
 
-def load_global_bounds(benchmark_id: int | None = None, env_id: str | None = None, projection_method: str = "UMAP"):
+def load_global_bounds(
+    benchmark_id: int | None = None,
+    env_id: str | None = None,
+    projection_method: str = "UMAP",
+    start_id: int | None = 0,
+):
     """
-    Load global bounds from joint projection metadata if available.
-    Benchmark_id takes priority over env_id.
-
-    Returns:
-        tuple: (global_x_range, global_y_range) or (None, None) if not found
+    Load global bounds from joint projection metadata if available, respecting `start_id`.
     """
-
     if benchmark_id is None and env_id is None:
         return None, None
 
     try:
-        # Look for joint projection metadata files
-        if benchmark_id is not None:
-            joint_metadata_pattern = (
-                f"data/saved_projections/joint_obs_state/*_{benchmark_id}_joint_obs_state_{projection_method}_*_metadata.json"
+        if env_id is not None:
+            selected = select_joint_projection_metadata(
+                env_id,
+                projection_method,
+                experiment_id=benchmark_id,
+                start_id=start_id,
+                prefer_obs_state=True,
             )
-        else:
-            joint_metadata_pattern = (
-                f"data/saved_projections/joint_obs_state/{env_id}_*_joint_obs_state_{projection_method}_*_metadata.json"
-            )
+            if selected is not None and selected.exists():
+                joint_metadata = json.loads(selected.read_text(encoding="utf-8"))
+                if "global_x_range" in joint_metadata and "global_y_range" in joint_metadata:
+                    return tuple(joint_metadata["global_x_range"]), tuple(joint_metadata["global_y_range"])
+
         import glob
 
-        metadata_files = glob.glob(joint_metadata_pattern)
+        patterns = []
+        if benchmark_id is not None:
+            patterns.extend(
+                [
+                    f"data/saved_projections/joint_obs_state/*_{benchmark_id}_joint_obs_state_{projection_method}_*_metadata.json",
+                    f"data/saved_projections/joint/*_{benchmark_id}_joint_{projection_method}_*_metadata.json",
+                ]
+            )
+        elif env_id is not None:
+            patterns.extend(
+                [
+                    f"data/saved_projections/joint_obs_state/{env_id}_*_joint_obs_state_{projection_method}_*_metadata.json",
+                    f"data/saved_projections/joint/{env_id}_*_joint_{projection_method}_*_metadata.json",
+                ]
+            )
 
-        print("SEARCH PATTERN:", joint_metadata_pattern)
-        print("FOUND FILES:", metadata_files)
+        candidates = []
+        for patt in patterns:
+            candidates.extend(glob.glob(patt))
 
-        if not metadata_files:
-            # Try the simpler joint projection pattern
-            if benchmark_id is not None:
-                joint_metadata_pattern = (
-                    f"data/saved_projections/joint/*_{benchmark_id}_joint_{projection_method}_*_metadata.json"
-                )
-            else:
-                joint_metadata_pattern = f"data/saved_projections/joint/{env_id}_*_joint_{projection_method}_*_metadata.json"
-            metadata_files = glob.glob(joint_metadata_pattern)
-
-        if metadata_files:
-            # Use the most recent metadata file
-            latest_file = max(metadata_files, key=os.path.getctime)
-
-            print("[INFO] Load global bounds from:", latest_file)
-
-            with open(latest_file) as f:
-                joint_metadata = json.load(f)
-
-            if "global_x_range" in joint_metadata and "global_y_range" in joint_metadata:
-                return tuple(joint_metadata["global_x_range"]), tuple(joint_metadata["global_y_range"])
+        if candidates:
+            norm_sid = normalize_start_id(start_id) if start_id is not None else None
+            matching = []
+            fallback = []
+            for path_str in candidates:
+                try:
+                    md = json.loads(Path(path_str).read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                cand_sid = md.get("start_id")
+                if norm_sid is not None and cand_sid is not None and int(cand_sid) == norm_sid:
+                    matching.append((os.path.getctime(path_str), md))
+                elif cand_sid is None:
+                    fallback.append((os.path.getctime(path_str), md))
+            chosen_pool = matching or fallback
+            if chosen_pool:
+                _, joint_metadata = max(chosen_pool, key=lambda entry: entry[0])
+                if "global_x_range" in joint_metadata and "global_y_range" in joint_metadata:
+                    return tuple(joint_metadata["global_x_range"]), tuple(joint_metadata["global_y_range"])
 
     except Exception as e:
         logger.warning(f"Failed to load global bounds: {e}")
 
     return None, None
+
+
+GRID_IMAGE_RENDER_VERSION = 7
 
 
 @router.post("/load_grid_projection_image", response_model=dict[str, Any], tags=["PROJECTION"])
@@ -387,41 +485,59 @@ async def load_grid_projection_image(
     checkpoint_step: int,
     projection_method: str = "UMAP",
     map_type: str = "prediction",  # Options: "prediction", "uncertainty", "both"
+    color_scale: str = "cividis",  # Configurable VSUP color scale (e.g. "cividis", "viridis", "plasma", "rdylbu")
+    show_contours: bool = False,  # Optional confidence-fading iso-reward contour lines (off by default)
+    start_id: int = 0,
 ):
     """
-    Load pre-computed grid projection image. Check if a cached image exists, otherwise compute it
+    Load pre-computed grid projection image for `(benchmark_id, checkpoint_step, start_id)`.
     """
+    sid = normalize_start_id(start_id)
 
-    # load the grid projection data
     prediction_data = await load_grid_projection_data(
         benchmark_id=benchmark_id,
         checkpoint_step=checkpoint_step,
         projection_method=projection_method,
+        start_id=sid,
     )
 
-    print("LOAD GRID PROJECTION IMAGE", benchmark_id, checkpoint_step, projection_method, map_type)
+    canonical_scale = InverseProjectionHandler.normalize_color_scale_name(color_scale)
+    safe_scale_slug = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in canonical_scale)
+    pred_timestamp = prediction_data.get("prediction_timestamp")
+
+    print(
+        "LOAD GRID PROJECTION IMAGE",
+        benchmark_id,
+        checkpoint_step,
+        sid,
+        projection_method,
+        map_type,
+        canonical_scale,
+        show_contours,
+    )
 
     # load experiment from benchmark_id
     db_experiment = await get_single_entry(database, Experiment, benchmark_id)
 
-    # Load global bounds for consistent scaling across checkpoints
-    global_x_range, global_y_range = load_global_bounds(benchmark_id, None, projection_method)
-    print(f"Global bounds: {global_x_range}, {global_y_range}")
+    # Load global bounds for consistent scaling across checkpoints for this starting position
+    global_x_range, global_y_range = load_global_bounds(benchmark_id, db_experiment.env_id, projection_method, start_id=sid)
+    print(f"Global bounds (start_{sid}): {global_x_range}, {global_y_range}")
 
-    # grid_coordianates are lists of lists, convert to numpy array
+    # grid_coordinates are lists of lists, convert to numpy array
     prediction_data["grid_coordinates"] = np.array(prediction_data["grid_coordinates"])
     prediction_data["original_coordinates"] = np.array(prediction_data["original_coordinates"])
 
-    # Expand global bounds to include the extents of the original coordinates
+    # Expand global bounds to include the extents of the grid and original coordinates
     try:
-        orig_coords = prediction_data["original_coordinates"]
-        if isinstance(orig_coords, np.ndarray):
-            oc = orig_coords
-        else:
-            oc = np.array(orig_coords)
-        if oc.size > 0:
-            min_x, max_x = float(np.min(oc[:, 0])), float(np.max(oc[:, 0]))
-            min_y, max_y = float(np.min(oc[:, 1])), float(np.max(oc[:, 1]))
+        coord_chunks = [
+            arr
+            for arr in (prediction_data["grid_coordinates"], prediction_data["original_coordinates"])
+            if isinstance(arr, np.ndarray) and arr.ndim == 2 and arr.size > 0
+        ]
+        if coord_chunks:
+            combined_coords = np.vstack(coord_chunks)
+            min_x, max_x = float(np.min(combined_coords[:, 0])), float(np.max(combined_coords[:, 0]))
+            min_y, max_y = float(np.min(combined_coords[:, 1])), float(np.max(combined_coords[:, 1]))
             if global_x_range is None or global_y_range is None:
                 global_x_range = (min_x, max_x)
                 global_y_range = (min_y, max_y)
@@ -431,88 +547,28 @@ async def load_grid_projection_image(
                 global_x_range = (min(gx0, min_x), max(gx1, max_x))
                 global_y_range = (min(gy0, min_y), max(gy1, max_y))
     except Exception as e:
-        logger.warning(f"Failed to expand bounds with original coordinates: {e}")
+        logger.warning(f"Failed to expand bounds with coordinates: {e}")
 
-    # Check if the image is already cached
-    data_path = CACHE_DIR / f"{benchmark_id}_{checkpoint_step}_{projection_method}_{map_type}.json"
-    if data_path.exists():
-        image_data = json.loads(data_path.read_text())
-        # Validate cached bounds against original coordinate extents; if they don't
-        # cover the coordinates, recompute the image with expanded bounds.
-        try:
-            oc = prediction_data["original_coordinates"]
-            if not isinstance(oc, np.ndarray):
-                oc = np.array(oc)
-            # Trigger recompute if render version changed
-            version_mismatch = image_data.get("render_version", 1) != 4
-            if oc.size > 0 and "x_range" in image_data and "y_range" in image_data:
-                x_min_c, x_max_c = float(np.min(oc[:, 0])), float(np.max(oc[:, 0]))
-                y_min_c, y_max_c = float(np.min(oc[:, 1])), float(np.max(oc[:, 1]))
-                xr = tuple(image_data["x_range"]) if isinstance(image_data["x_range"], list) else image_data["x_range"]
-                yr = tuple(image_data["y_range"]) if isinstance(image_data["y_range"], list) else image_data["y_range"]
-                needs_recompute = version_mismatch or x_min_c < xr[0] or x_max_c > xr[1] or y_min_c < yr[0] or y_max_c > yr[1]
-                if needs_recompute:
-                    # Expand global ranges to include original coordinates
-                    gx0, gx1 = global_x_range if global_x_range else (xr[0], xr[1])
-                    gy0, gy1 = global_y_range if global_y_range else (yr[0], yr[1])
-                    global_x_range = (min(gx0, x_min_c), max(gx1, x_max_c))
-                    global_y_range = (min(gy0, y_min_c), max(gy1, y_max_c))
-                    if map_type == "both":
-                        grid_predictions = prediction_data["grid_predictions"]
-                        grid_uncertainties = prediction_data["grid_uncertainties"]
-                        original_predictions = prediction_data["original_predictions"]
-                        original_uncertainties = prediction_data["original_uncertainties"]
-                        image_data = InverseProjectionHandler.precompute_bivariate_interpolated_surface(
-                            grid_coords=prediction_data["grid_coordinates"],
-                            grid_predictions=grid_predictions,
-                            grid_uncertainties=grid_uncertainties,
-                            additional_coords=prediction_data["original_coordinates"],
-                            additional_predictions=original_predictions,
-                            additional_uncertainties=original_uncertainties,
-                            resolution=500,
-                            global_x_range=global_x_range,
-                            global_y_range=global_y_range,
-                        )
-                    else:
-                        grid_value_name = "grid_predictions" if map_type == "prediction" else "grid_uncertainties"
-                        original_value_name = "original_predictions" if map_type == "prediction" else "original_uncertainties"
-                        image_data = InverseProjectionHandler.precompute_interpolated_surface(
-                            grid_coords=prediction_data["grid_coordinates"],
-                            grid_values=prediction_data[grid_value_name],
-                            resolution=500,
-                            additional_coords=prediction_data["original_coordinates"],
-                            additional_values=prediction_data[original_value_name],
-                            global_x_range=global_x_range,
-                            global_y_range=global_y_range,
-                        )
-                    image_data["render_version"] = 4
-                    # Overwrite cache with updated image
-                    with open(data_path, "w") as f:
-                        json.dump(image_data, f)
-        except Exception as e:
-            logger.warning(f"Failed to validate cached image bounds: {e}")
-    else:
+    def _compute_surface_payload() -> dict[str, Any]:
         if map_type == "both":
-            # Load both prediction and uncertainty data
-            grid_predictions = prediction_data["grid_predictions"]
-            grid_uncertainties = prediction_data["grid_uncertainties"]
-            original_predictions = prediction_data["original_predictions"]
-            original_uncertainties = prediction_data["original_uncertainties"]
-            image_data = InverseProjectionHandler.precompute_bivariate_interpolated_surface(
+            payload = InverseProjectionHandler.precompute_bivariate_interpolated_surface(
                 grid_coords=prediction_data["grid_coordinates"],
-                grid_predictions=grid_predictions,
-                grid_uncertainties=grid_uncertainties,
+                grid_predictions=prediction_data["grid_predictions"],
+                grid_uncertainties=prediction_data["grid_uncertainties"],
                 additional_coords=prediction_data["original_coordinates"],
-                additional_predictions=original_predictions,
-                additional_uncertainties=original_uncertainties,
+                additional_predictions=prediction_data["original_predictions"],
+                additional_uncertainties=prediction_data["original_uncertainties"],
                 resolution=500,
                 global_x_range=global_x_range,
                 global_y_range=global_y_range,
+                color_scale=canonical_scale,
+                show_contours=show_contours,
             )
         else:
             grid_value_name = "grid_predictions" if map_type == "prediction" else "grid_uncertainties"
             original_value_name = "original_predictions" if map_type == "prediction" else "original_uncertainties"
-            image_data = InverseProjectionHandler.precompute_interpolated_surface(
+            single_cmap = canonical_scale if map_type == "prediction" else "viridis"
+            payload = InverseProjectionHandler.precompute_interpolated_surface(
                 grid_coords=prediction_data["grid_coordinates"],
                 grid_values=prediction_data[grid_value_name],
                 resolution=500,
@@ -520,10 +576,60 @@ async def load_grid_projection_image(
                 additional_values=prediction_data[original_value_name],
                 global_x_range=global_x_range,
                 global_y_range=global_y_range,
+                cmap=single_cmap,
+            )
+        payload["render_version"] = GRID_IMAGE_RENDER_VERSION
+        payload["color_scale"] = canonical_scale
+        payload["show_contours"] = bool(show_contours)
+        if pred_timestamp:
+            payload["prediction_timestamp"] = pred_timestamp
+        return payload
+
+    # Cache path per `(benchmark_id, checkpoint_step, start_id, projection_method, map_type)`
+    start_slug = f"_s{sid}"
+    if map_type == "both" and not (canonical_scale == "cividis" and not show_contours):
+        contour_slug = "contours" if show_contours else "nocontours"
+        data_path = CACHE_DIR / f"{benchmark_id}_{checkpoint_step}{start_slug}_{projection_method}_{map_type}_{safe_scale_slug}_{contour_slug}.json"
+    elif map_type == "prediction" and canonical_scale != "cividis":
+        data_path = CACHE_DIR / f"{benchmark_id}_{checkpoint_step}{start_slug}_{projection_method}_{map_type}_{safe_scale_slug}.json"
+    else:
+        data_path = CACHE_DIR / f"{benchmark_id}_{checkpoint_step}{start_slug}_{projection_method}_{map_type}.json"
+        if sid == 0 and not data_path.exists():
+            legacy_data_path = CACHE_DIR / f"{benchmark_id}_{checkpoint_step}_{projection_method}_{map_type}.json"
+            canonical_pred_path = CACHE_DIR / f"{build_projection_hash(process_env_name(db_experiment.env_id), db_experiment.id, checkpoint_step, projection_method, 0)}_inverse_predictions.json"
+            if legacy_data_path.exists() and not canonical_pred_path.exists():
+                data_path = legacy_data_path
+
+    image_data: dict[str, Any] | None = None
+    if data_path.exists():
+        try:
+            cached = json.loads(data_path.read_text())
+            version_mismatch = cached.get("render_version", 1) != GRID_IMAGE_RENDER_VERSION
+            scale_mismatch = cached.get("color_scale", "cividis") != canonical_scale
+            contour_mismatch = map_type == "both" and bool(cached.get("show_contours", False)) != bool(show_contours)
+            timestamp_mismatch = bool(
+                pred_timestamp
+                and cached.get("prediction_timestamp")
+                and cached.get("prediction_timestamp") != pred_timestamp
             )
 
-        # Save the image
-        image_data["render_version"] = 4
+            bounds_mismatch = False
+            oc = prediction_data["original_coordinates"]
+            if isinstance(oc, np.ndarray) and oc.size > 0 and "x_range" in cached and "y_range" in cached:
+                x_min_c, x_max_c = float(np.min(oc[:, 0])), float(np.max(oc[:, 0]))
+                y_min_c, y_max_c = float(np.min(oc[:, 1])), float(np.max(oc[:, 1]))
+                xr = tuple(cached["x_range"])
+                yr = tuple(cached["y_range"])
+                if x_min_c < xr[0] or x_max_c > xr[1] or y_min_c < yr[0] or y_max_c > yr[1]:
+                    bounds_mismatch = True
+
+            if not (version_mismatch or scale_mismatch or contour_mismatch or timestamp_mismatch or bounds_mismatch):
+                image_data = cached
+        except Exception as e:
+            logger.warning(f"Failed to validate cached image {data_path}: {e}")
+
+    if image_data is None:
+        image_data = _compute_surface_payload()
         with open(data_path, "w") as f:
             json.dump(image_data, f)
 
@@ -596,42 +702,41 @@ async def load_grid_projection_image(
     # Optional sequencing data for trajectory reconstruction on the frontend.
     image_data["episode_indices"] = prediction_data.get("episode_indices", [])
     image_data["dones"] = prediction_data.get("dones", [])
+    image_data["original_actions"] = prediction_data.get("original_actions", [])
+    image_data["start_id"] = sid
+    image_data["available_start_states"] = prediction_data.get("available_start_states") or load_start_states_metadata(
+        db_experiment.env_id,
+        db_experiment.id,
+        checkpoint_step=checkpoint_step,
+    )
+    image_data["action_space_info"] = prediction_data.get("action_space_info") or await _load_action_space_info(
+        db_experiment.env_id
+    )
 
     return image_data
 
 
 class UncertaintyDifferenceRequest(BaseModel):
-    """Request payload for uncertainty difference computation."""
+    """Request payload for uncertainty difference computation (cross-checkpoint for a shared starting position)."""
 
     benchmark_id: int
     current_checkpoint_step: int
     previous_checkpoint_step: int
     projection_method: str = "UMAP"
+    start_id: int = 0
 
 
 @router.post("/load_uncertainty_difference", response_model=dict[str, Any], tags=["PROJECTION"])
 async def load_uncertainty_difference(
     request: UncertaintyDifferenceRequest,
 ):
-    """Compute the uncertainty difference between two checkpoints along with trajectory overlays."""
+    """Compute the uncertainty difference between two checkpoints for a given starting position (`start_id`)."""
 
     benchmark_id = request.benchmark_id
     current_checkpoint_step = request.current_checkpoint_step
     previous_checkpoint_step = request.previous_checkpoint_step
     projection_method = request.projection_method
-
-    cache_filename = (
-        f"{benchmark_id}_{previous_checkpoint_step}_{current_checkpoint_step}_{projection_method}_uncertainty_diff.json"
-    )
-    cache_path = CACHE_DIR / cache_filename
-
-    if cache_path.exists():
-        try:
-            with cache_path.open("r") as cache_file:
-                cached_payload = json.load(cache_file)
-            return cached_payload
-        except Exception as exc:  # pragma: no cover - best effort cache read
-            logger.warning("Failed to load cached uncertainty difference: %s", exc)
+    sid = normalize_start_id(request.start_id)
 
     if previous_checkpoint_step is None:
         raise HTTPException(status_code=400, detail="previous_checkpoint_step is required")
@@ -639,20 +744,58 @@ async def load_uncertainty_difference(
     if previous_checkpoint_step == current_checkpoint_step:
         raise HTTPException(status_code=400, detail="Checkpoints must be different to compute a difference")
 
-    # Load experiment metadata and cached prediction data
     db_experiment = await get_single_entry(database, Experiment, benchmark_id)
+    if db_experiment is None:
+        raise HTTPException(status_code=404, detail=f"Experiment {benchmark_id} not found")
     env_name = process_env_name(db_experiment.env_id)
+    available_start_states = load_start_states_metadata(
+        db_experiment.env_id,
+        db_experiment.id,
+        checkpoint_step=current_checkpoint_step,
+    )
+
+    cache_filename = (
+        f"{benchmark_id}_{previous_checkpoint_step}_{current_checkpoint_step}_s{sid}_{projection_method}_uncertainty_diff.json"
+    )
+    cache_path = CACHE_DIR / cache_filename
+
+    if cache_path.exists():
+        try:
+            with cache_path.open("r") as cache_file:
+                cached_payload = json.load(cache_file)
+            cached_payload.setdefault("start_id", sid)
+            cached_payload["available_start_states"] = available_start_states
+            return cached_payload
+        except Exception as exc:  # pragma: no cover - best effort cache read
+            logger.warning("Failed to load cached uncertainty difference: %s", exc)
+    elif sid == 0:
+        legacy_cache_path = CACHE_DIR / (
+            f"{benchmark_id}_{previous_checkpoint_step}_{current_checkpoint_step}_{projection_method}_uncertainty_diff.json"
+        )
+        canonical_pred = CACHE_DIR / (
+            f"{build_projection_hash(env_name, db_experiment.id, current_checkpoint_step, projection_method, 0)}_inverse_predictions.json"
+        )
+        if legacy_cache_path.exists() and not canonical_pred.exists():
+            try:
+                cached_payload = json.loads(legacy_cache_path.read_text(encoding="utf-8"))
+                cached_payload.setdefault("start_id", 0)
+                cached_payload["available_start_states"] = available_start_states
+                return cached_payload
+            except Exception as exc:
+                logger.warning("Failed to load legacy cached uncertainty difference: %s", exc)
 
     try:
         current_prediction = await load_grid_projection_data(
             benchmark_id=benchmark_id,
             checkpoint_step=current_checkpoint_step,
             projection_method=projection_method,
+            start_id=sid,
         )
         previous_prediction = await load_grid_projection_data(
             benchmark_id=benchmark_id,
             checkpoint_step=previous_checkpoint_step,
             projection_method=projection_method,
+            start_id=sid,
         )
     except HTTPException as exc:
         raise HTTPException(status_code=exc.status_code, detail=f"Failed to load projection data: {exc.detail}") from exc
@@ -676,8 +819,8 @@ async def load_uncertainty_difference(
         aligned_current = grid_unc_current
         aligned_previous = grid_unc_prev
     else:
-        current_map = {tuple(coord): val for coord, val in zip(grid_coords_current, grid_unc_current)}
-        previous_map = {tuple(coord): val for coord, val in zip(grid_coords_prev, grid_unc_prev)}
+        current_map = {tuple(np.round(coord, 6)): val for coord, val in zip(grid_coords_current, grid_unc_current)}
+        previous_map = {tuple(np.round(coord, 6)): val for coord, val in zip(grid_coords_prev, grid_unc_prev)}
         shared_keys = sorted(set(current_map.keys()) & set(previous_map.keys()))
 
         if not shared_keys:
@@ -695,7 +838,7 @@ async def load_uncertainty_difference(
     else:
         value_range = (-max_abs_diff, max_abs_diff)
 
-    global_x_range, global_y_range = load_global_bounds(benchmark_id, None, projection_method)
+    global_x_range, global_y_range = load_global_bounds(benchmark_id, db_experiment.env_id, projection_method, start_id=sid)
 
     def extend_bounds(existing_range: tuple[float, float] | None, values: np.ndarray) -> tuple[float, float] | None:
         if values.size == 0:
@@ -756,17 +899,21 @@ async def load_uncertainty_difference(
         experiment_id=db_experiment.id,
         checkpoint_step=current_checkpoint_step,
         projection_method=projection_method,
+        start_id=sid,
     )
     trajectories_previous = _load_projection_trajectories(
         env_name=db_experiment.env_id,
         experiment_id=db_experiment.id,
         checkpoint_step=previous_checkpoint_step,
         projection_method=projection_method,
+        start_id=sid,
     )
 
     response_payload = {
         "current_checkpoint": current_checkpoint_step,
         "previous_checkpoint": previous_checkpoint_step,
+        "start_id": sid,
+        "available_start_states": available_start_states,
         "difference_image": diff_image_data["image"],
         "projection_bounds": projection_bounds,
         "difference_range": {
@@ -888,3 +1035,68 @@ async def coordinates_to_states(request: CoordinateToStateRequest):
         raise HTTPException(status_code=404, detail=f"Model not found: {request.model_path}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error predicting states: {e!s}")
+
+
+class EvaluateStateQueryRequest(BaseModel):
+    """Request payload for semantic & structured state/trajectory/transition querying."""
+
+    benchmark_id: int
+    checkpoint_step: int
+    start_id: int = 0
+    query_text: str | None = None
+    ast: dict[str, Any] | None = None
+    selected_state_index: int | None = None
+    predicted_rewards: list[float] | None = None
+    predicted_uncertainties: list[float] | None = None
+    divergences: list[float] | None = None
+    projection_coords: list[list[float]] | None = None
+
+
+@router.get("/query_context", response_model=dict[str, Any], tags=["PROJECTION", "QUERY"])
+async def get_projection_query_context(benchmark_id: int, checkpoint_step: int, start_id: int = 0):
+    """
+    Return semantic & kinematic step-level features, summary statistics, and
+    standardized state/action vectors for interactive querying on the projection canvas.
+    """
+    db_experiment = await get_single_entry(database, Experiment, benchmark_id)
+    if db_experiment is None:
+        raise HTTPException(status_code=404, detail=f"Experiment {benchmark_id} not found")
+    return await extract_checkpoint_query_context(db_experiment, checkpoint_step, start_id=normalize_start_id(start_id))
+
+
+@router.post("/evaluate_query", response_model=dict[str, Any], tags=["PROJECTION", "QUERY"])
+async def evaluate_projection_query(request: EvaluateStateQueryRequest):
+    """
+    Parse natural-language or structured AST queries over states, state-action
+    transitions, and trajectories, returning matching global state & episode indices.
+    """
+    db_experiment = await get_single_entry(database, Experiment, request.benchmark_id)
+    if db_experiment is None:
+        raise HTTPException(status_code=404, detail=f"Experiment {request.benchmark_id} not found")
+
+    context = await extract_checkpoint_query_context(
+        db_experiment,
+        request.checkpoint_step,
+        start_id=normalize_start_id(request.start_id),
+    )
+    ast = request.ast
+    if ast is None:
+        ast = parse_natural_query(
+            request.query_text or "",
+            is_robotics=bool(context.get("is_robotics", False)),
+            physical_units=bool(context.get("physical_units", False)),
+        )
+
+    evaluation = evaluate_query_ast(
+        ast=ast,
+        context=context,
+        predicted_rewards=request.predicted_rewards,
+        predicted_uncertainties=request.predicted_uncertainties,
+        divergences=request.divergences,
+        projection_coords=request.projection_coords,
+        selected_state_index=request.selected_state_index,
+    )
+    return {
+        "parsed_ast": ast,
+        **evaluation,
+    }
