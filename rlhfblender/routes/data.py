@@ -637,12 +637,18 @@ class ActionLabelRequest(BaseModel):
     envId: str
 
 
-class ClusterFrameRequest(BaseModel):
-    """Request model for extracting frames from cluster selection"""
+class ClusterSegmentRange(BaseModel):
+    start: int
+    end: int
 
-    cluster_indices: list[int]  # List of step indices within their respective episodes
-    episode_data: list[dict]  # List of episode information for each trajectory
-    max_states_to_show: int = 12
+
+class ClusterFrameRequest(BaseModel):
+    """Request model for extracting frames or consecutive-segment GIFs from cluster selection"""
+
+    cluster_indices: list[int] = []  # Fallback single step indices within their respective episodes
+    cluster_segments: list[ClusterSegmentRange] | None = None  # Optional [start, end] consecutive step ranges
+    episode_data: list[dict]  # List of episode information for each trajectory/segment
+    max_states_to_show: int = 9
 
 
 @router.post("/get_action_label_urls", response_model=list[str])
@@ -668,44 +674,79 @@ async def get_action_label_urls(request: ActionLabelRequest):
 @router.post("/get_cluster_frames", response_model=list[str])
 async def get_cluster_frames(request: ClusterFrameRequest):
     """
-    Extract frames from videos for cluster selection.
-    Returns base64-encoded images for the specified steps from each trajectory.
-    Each cluster_index corresponds to a step within its respective episode.
+    Extract animated GIFs for consecutive cluster segments (when `cluster_segments` is provided)
+    or static JPEG frames for individual step indices (`cluster_indices`).
     """
     try:
-        frame_images = []
+        limit = max(1, int(request.max_states_to_show or 9))
 
-        # Process each cluster index with its corresponding episode data
-        for cluster_index, episode_info in zip(request.cluster_indices, request.episode_data):
-            # Extract episode details
-            env_name = episode_info.get("env_name", "")
-            benchmark_id = episode_info.get("benchmark_id", 0)
-            checkpoint_step = episode_info.get("checkpoint_step", 0)
-            start_id = normalize_start_id(episode_info.get("start_id", 0))
-            episode_num = episode_info.get("episode_num", 0)
+        def _extract_batch() -> list[str]:
+            frame_images: list[str] = []
 
-            video_path = str(
-                resolve_artifact_path(
-                    category="renders",
-                    env_name=env_name,
-                    benchmark_id=benchmark_id,
-                    checkpoint_step=checkpoint_step,
-                    episode_num=episode_num,
-                    start_id=start_id,
+            if request.cluster_segments is not None and len(request.cluster_segments) > 0:
+                pairs = list(zip(request.cluster_segments, request.episode_data))[:limit]
+                for seg_range, episode_info in pairs:
+                    env_name = episode_info.get("env_name", "")
+                    benchmark_id = episode_info.get("benchmark_id", 0)
+                    checkpoint_step = episode_info.get("checkpoint_step", 0)
+                    start_id = normalize_start_id(episode_info.get("start_id", 0))
+                    episode_num = episode_info.get("episode_num", 0)
+
+                    video_path = str(
+                        resolve_artifact_path(
+                            category="renders",
+                            env_name=env_name,
+                            benchmark_id=benchmark_id,
+                            checkpoint_step=checkpoint_step,
+                            episode_num=episode_num,
+                            start_id=start_id,
+                        )
+                    )
+
+                    if not os.path.exists(video_path):
+                        print(f"Warning: Video not found at {video_path}")
+                        frame_images.append("")
+                        continue
+
+                    media_data_uri = extract_segment_gif_from_video(
+                        video_path,
+                        seg_range.start,
+                        seg_range.end,
+                    )
+                    frame_images.append(media_data_uri or "")
+
+                return frame_images
+
+            # Fallback: single-frame extraction per cluster_index
+            for cluster_index, episode_info in list(zip(request.cluster_indices, request.episode_data))[:limit]:
+                env_name = episode_info.get("env_name", "")
+                benchmark_id = episode_info.get("benchmark_id", 0)
+                checkpoint_step = episode_info.get("checkpoint_step", 0)
+                start_id = normalize_start_id(episode_info.get("start_id", 0))
+                episode_num = episode_info.get("episode_num", 0)
+
+                video_path = str(
+                    resolve_artifact_path(
+                        category="renders",
+                        env_name=env_name,
+                        benchmark_id=benchmark_id,
+                        checkpoint_step=checkpoint_step,
+                        episode_num=episode_num,
+                        start_id=start_id,
+                    )
                 )
-            )
 
-            if not os.path.exists(video_path):
-                # Skip if video doesn't exist but log the issue
-                print(f"Warning: Video not found at {video_path}")
-                continue
+                if not os.path.exists(video_path):
+                    print(f"Warning: Video not found at {video_path}")
+                    frame_images.append("")
+                    continue
 
-            # Extract frame at the specified step index within this episode
-            frame_base64 = extract_frame_from_video(video_path, cluster_index)
-            if frame_base64:
-                frame_images.append(frame_base64)
+                frame_base64 = extract_frame_from_video(video_path, cluster_index)
+                frame_images.append(frame_base64 or "")
 
-        return frame_images
+            return frame_images
+
+        return await asyncio.to_thread(_extract_batch)
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error extracting frames: {e!s}")
@@ -796,6 +837,95 @@ def extract_frame_from_video(video_path: str, frame_index: int) -> str | None:
 
     except Exception as e:
         print(f"Error extracting frame from {video_path} at index {frame_index}: {e}")
+        return None
+
+
+def extract_segment_gif_from_video(
+    video_path: str,
+    start_frame: int,
+    end_frame: int,
+    max_frames: int = 36,
+    max_dim: int = 240,
+) -> str | None:
+    """
+    Extract consecutive frames [start_frame, end_frame] from a video file and return
+    an animated looping GIF data URI (or a JPEG data URI when start_frame == end_frame).
+    """
+    import io
+    from PIL import Image
+
+    try:
+        s_idx = max(0, int(start_frame))
+        e_idx = max(s_idx, int(end_frame))
+        if s_idx == e_idx:
+            return extract_frame_from_video(video_path, s_idx)
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return None
+
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if total_frames > 0:
+            s_idx = min(s_idx, total_frames - 1)
+            e_idx = min(max(s_idx, e_idx), total_frames - 1)
+
+        if s_idx == e_idx:
+            cap.release()
+            return extract_frame_from_video(video_path, s_idx)
+
+        cap.set(cv2.CAP_PROP_POS_FRAMES, s_idx)
+        raw_frames: list[np.ndarray] = []
+        target_count = e_idx - s_idx + 1
+        for _ in range(target_count):
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+            raw_frames.append(frame)
+        cap.release()
+
+        if not raw_frames:
+            return None
+        if len(raw_frames) == 1:
+            _, buffer = cv2.imencode(".jpg", raw_frames[0], [cv2.IMWRITE_JPEG_QUALITY, 90])
+            return f"data:image/jpeg;base64,{base64.b64encode(buffer).decode('utf-8')}"
+
+        total_segment_len = len(raw_frames)
+        if total_segment_len > max_frames:
+            sample_positions = np.linspace(0, total_segment_len - 1, max_frames, dtype=int)
+            raw_frames = [raw_frames[int(pos)] for pos in sample_positions]
+
+        pil_frames: list[Image.Image] = []
+        for frame_bgr in raw_frames:
+            h, w = frame_bgr.shape[:2]
+            if max(h, w) > max_dim and h > 0 and w > 0:
+                scale = max_dim / float(max(h, w))
+                new_w = max(1, int(round(w * scale)))
+                new_h = max(1, int(round(h * scale)))
+                frame_bgr = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            pil_frames.append(Image.fromarray(frame_rgb))
+
+        effective_fps = min(max(fps if fps > 1.0 else 12.0, 8.0), 15.0)
+        stride = max(1.0, float(total_segment_len) / float(len(pil_frames)))
+        frame_ms = int(np.clip(round((1000.0 / effective_fps) * stride), 55, 220))
+        durations = [frame_ms] * len(pil_frames)
+        durations[-1] = max(frame_ms * 2, 280)
+
+        gif_buffer = io.BytesIO()
+        pil_frames[0].save(
+            gif_buffer,
+            format="GIF",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=durations,
+            loop=0,
+        )
+        gif_base64 = base64.b64encode(gif_buffer.getvalue()).decode("utf-8")
+        return f"data:image/gif;base64,{gif_base64}"
+
+    except Exception as e:
+        print(f"Error extracting segment GIF from {video_path} [{start_frame}..{end_frame}]: {e}")
         return None
 
 

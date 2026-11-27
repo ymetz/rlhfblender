@@ -59,6 +59,156 @@ app.mount("/datafiles", StaticFiles(directory="data"), name="datafiles")
 database = Database(os.environ.get("RLHFBLENDER_DB_HOST", "sqlite:///rlhfblender.db"))
 
 
+DEFAULT_SEED_ENVIRONMENTS = [
+    {
+        "env_name": "metaworld-sweep-into-v3",
+        "registered": 1,
+        "registration_id": "metaworld-sweep-into-v3",
+        "observation_space_info": {
+            "label": "Box((39,))",
+            "shape": [39],
+            "dtype": "float64",
+            "labels": {str(i): i for i in range(39)},
+        },
+        "action_space_info": {
+            "label": "Box((4,))",
+            "shape": [4],
+            "dtype": "float32",
+            "labels": {str(i): i for i in range(4)},
+            "low": [-1.0, -1.0, -1.0, -1.0],
+            "high": [1.0, 1.0, 1.0, 1.0],
+        },
+        "has_state_loading": 0,
+        "description": "MetaWorld Sawyer Sweep-Into-Goal V3 robotic manipulation environment.",
+        "tags": [],
+        "gym_entry_point": "",
+        "additional_gym_packages": ["metaworld"],
+    },
+    {
+        "env_name": "LunarLander Continuous",
+        "registered": 1,
+        "registration_id": "LunarLanderContinuous-v3",
+        "observation_space_info": {
+            "label": "Box((8,))",
+            "shape": [8],
+            "dtype": "float32",
+            "labels": {str(i): i for i in range(8)},
+        },
+        "action_space_info": {
+            "label": "Box((2,))",
+            "shape": [2],
+            "dtype": "float32",
+            "labels": {"0": "main_engine", "1": "lateral_thruster"},
+            "low": [-1.0, -1.0],
+            "high": [1.0, 1.0],
+        },
+        "has_state_loading": 0,
+        "description": "Continuous 2D main/lateral thruster lunar landing with fuel-efficiency, tilt stability, and touchdown-precision trade-offs.",
+        "tags": [],
+        "gym_entry_point": "",
+        "additional_gym_packages": [],
+    },
+    {
+        "env_name": "Tactical Traffic Intersection",
+        "registered": 1,
+        "registration_id": "highway-intersection-v1",
+        "observation_space_info": {
+            "label": "Box((40,))",
+            "shape": [40],
+            "dtype": "float32",
+            "labels": {str(i): i for i in range(40)},
+        },
+        "action_space_info": {
+            "label": "Box((2,))",
+            "shape": [2],
+            "dtype": "float32",
+            "labels": {"0": "acceleration", "1": "steering"},
+            "low": [-1.0, -1.0],
+            "high": [1.0, 1.0],
+        },
+        "has_state_loading": 0,
+        "description": "Continuous multi-vehicle unprotected four-way intersection negotiation.",
+        "tags": [],
+        "gym_entry_point": "rlhfblender.data_collection.highway_traffic_env:TacticalIntersectionEnv",
+        "additional_gym_packages": [],
+    },
+    {
+        "env_name": "LLM Chunk Trajectory",
+        "registered": 1,
+        "registration_id": "llm-chunk-traj-v0",
+        "observation_space_info": {
+            "label": "Box((40,))",
+            "shape": [40],
+            "dtype": "float32",
+            "labels": {str(i): i for i in range(40)},
+        },
+        "action_space_info": {
+            "label": "Discrete((4,))",
+            "shape": [4],
+            "dtype": "int64",
+            "labels": {
+                "0": "verify_analytical",
+                "1": "concise_direct",
+                "2": "elaborate_hedge",
+                "3": "confident_shortcut",
+            },
+        },
+        "has_state_loading": 0,
+        "description": "Multi-step LLM response/reasoning construction over semantic chunk embeddings.",
+        "tags": [],
+        "gym_entry_point": "rlhfblender.data_collection.llm_text_trajectory_env:LLMChunkTrajectoryEnv",
+        "additional_gym_packages": [],
+    },
+    {
+        "env_name": "dash-driving-v0",
+        "registered": 1,
+        "registration_id": "dash-driving-v0",
+        "observation_space_info": {
+            "label": "Box((10,))",
+            "shape": [10],
+            "dtype": "float32",
+            "labels": {str(i): i for i in range(10)},
+        },
+        "action_space_info": {
+            "label": "Box((3,))",
+            "shape": [3],
+            "dtype": "float32",
+            "labels": {"0": 0, "1": 1, "2": 2},
+            "low": [-1.0, 0.0, 0.0],
+            "high": [1.0, 1.0, 1.0],
+        },
+        "has_state_loading": 0,
+        "description": "Continuous 2D physics driving environment with steer/gas/brake control.",
+        "tags": [],
+        "gym_entry_point": "rlhfblender.data_collection.dash_driving_gym_env:DashDrivingGymEnv",
+        "additional_gym_packages": [],
+    },
+]
+
+
+async def _seed_default_project_and_environments() -> None:
+    """Seed the default RLHF-Blender project and built-in environments when starting on an empty DB."""
+    existing_envs = await db_handler.get_all(database, Environment)
+    existing_env_ids = {e.registration_id for e in existing_envs}
+    for env_dict in DEFAULT_SEED_ENVIRONMENTS:
+        if env_dict["registration_id"] not in existing_env_ids:
+            await db_handler.add_entry(database, Environment, env_dict)
+
+    existing_projects = await db_handler.get_all(database, Project)
+    if not existing_projects:
+        await db_handler.add_entry(
+            database,
+            Project,
+            {
+                "project_name": "RLHF-Blender",
+                "project_environments": [e["registration_id"] for e in DEFAULT_SEED_ENVIRONMENTS],
+                "project_experiments": [],
+                "project_datasets": [],
+                "project_tags": [],
+            },
+        )
+
+
 @app.on_event("startup")
 async def startup():
     await database.connect()
@@ -67,6 +217,7 @@ async def startup():
     await db_handler.create_table_from_model(database, Environment)
     await db_handler.create_table_from_model(database, Dataset)
     await db_handler.create_table_from_model(database, TrackingItem)
+    await _seed_default_project_and_environments()
 
     # Factory that creates a fresh Logger instance per participant session
     logger_type = os.environ.get("RLHFBLENDER_LOGGER_TYPE", "auto").strip().lower()

@@ -46,6 +46,15 @@ RUN cd ${CODE_DIR}/rlhfblender && \
     pip install --no-cache-dir --only-binary=av -e . && \
     pip install --no-cache-dir opencv-python-headless google-auth-oauthlib
 
+# Install Box2D and pygame for LunarLander / 2D Gym environments (placed after main pip
+# layer so existing Kaniko layer cache for Playwright and PyTorch is preserved).
+USER root
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends swig build-essential && \
+    rm -rf /var/lib/apt/lists/*
+USER $MAMBA_USER
+RUN pip install --no-cache-dir "gymnasium[box2d]" pygame
+
 # 3. Copy rapidly changing application code & configs LAST (rebuilds in ~10s when cached)
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./rlhfblender/ ${CODE_DIR}/rlhfblender/rlhfblender/
 COPY --chown=$MAMBA_USER:$MAMBA_USER ./multi-type-feedback/ ${CODE_DIR}/rlhfblender/multi-type-feedback/
