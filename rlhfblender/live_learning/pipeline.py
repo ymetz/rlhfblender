@@ -50,6 +50,67 @@ def _mp_context():
     return mp.get_context("spawn")
 
 
+def effective_cpu_count() -> int:
+    """Return usable CPU cores, respecting Linux cgroup v1/v2 quotas and CPU affinity."""
+    candidates: list[int] = []
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = len(os.sched_getaffinity(0))
+            if affinity > 0:
+                candidates.append(affinity)
+        except Exception:
+            pass
+    # cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>"
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            parts = f.read().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                quota, period = int(parts[0]), int(parts[1])
+                if quota > 0 and period > 0:
+                    candidates.append(max(1, quota // period))
+    except Exception:
+        pass
+    # cgroup v1: /sys/fs/cgroup/cpu/cpu.cfs_quota_us & cpu.cfs_period_us
+    try:
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") as fq, open("/sys/fs/cgroup/cpu/cpu.cfs_period_us") as fp:
+            quota, period = int(fq.read().strip()), int(fp.read().strip())
+            if quota > 0 and period > 0:
+                candidates.append(max(1, quota // period))
+    except Exception:
+        pass
+    host_cpus = os.cpu_count() or 2
+    if host_cpus > 0:
+        candidates.append(host_cpus)
+    return max(1, min(candidates)) if candidates else 2
+
+
+def effective_memory_limit_gb() -> float | None:
+    """Return container memory limit in GiB if constrained by Linux cgroup v1/v2, else None."""
+    paths = (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    )
+    for path in paths:
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+            if not raw or raw == "max":
+                continue
+            limit_bytes = int(raw)
+            # Ignore effectively unlimited cgroup v1 values (>= 1 TiB)
+            if 0 < limit_bytes < (1 << 40):
+                return limit_bytes / float(1 << 30)
+        except Exception:
+            continue
+    return None
+
+
+def is_memory_constrained(threshold_gb: float = 6.0) -> bool:
+    """True when running inside a container with a cgroup memory limit <= threshold_gb."""
+    mem_gb = effective_memory_limit_gb()
+    return mem_gb is not None and mem_gb <= threshold_gb
+
+
 def default_num_rollout_workers(n_trajectories: int) -> int:
     env_value = os.environ.get("RLHFBLENDER_LIVE_WORKERS")
     if env_value:
@@ -57,9 +118,17 @@ def default_num_rollout_workers(n_trajectories: int) -> int:
             return max(1, int(env_value))
         except ValueError:
             pass
-    cpu_count = os.cpu_count() or 2
+    cpu_count = effective_cpu_count()
+    mem_gb = effective_memory_limit_gb()
+    if mem_gb is not None and mem_gb <= 3.0:
+        max_by_mem = 1
+    elif mem_gb is not None and mem_gb <= 6.0:
+        # In a 4 GiB container, each spawned worker process uses ~350 MB RSS; cap at 2 workers.
+        max_by_mem = 2
+    else:
+        max_by_mem = 8
     # Leave some cores for RL training / the web server.
-    return max(1, min(n_trajectories, max(1, cpu_count - 2), 8))
+    return max(1, min(n_trajectories, max(1, cpu_count - 1 if cpu_count <= 4 else cpu_count - 2), max_by_mem))
 
 
 def get_rollout_executor(n_workers: int) -> ProcessPoolExecutor:
@@ -126,6 +195,10 @@ def warmup_rollout_workers(env_name: str, env_kwargs: dict | None, env_seed: int
 def warmup_projection_worker() -> Future | None:
     global _projection_warm
     if _projection_warm:
+        return None
+    if is_memory_constrained():
+        # Reuse the rollout worker pool in memory-constrained containers to avoid an extra ~400 MB process.
+        _projection_warm = True
         return None
     try:
         future = get_projection_executor().submit(projection_job.warmup)
@@ -403,15 +476,23 @@ def write_uncertainties(drlhf, episodes: list[dict[str, Any]], output_name: str,
 # Projections
 # --------------------------------------------------------------------------------------------
 async def run_projection_job_async(job: dict[str, Any], timeout: float = 600.0) -> dict[str, Any]:
-    """Run the projection + prediction job in the persistent projection process (non-blocking)."""
+    """Run the projection + prediction job in a worker process (non-blocking)."""
     loop = asyncio.get_running_loop()
+    use_rollout_pool = is_memory_constrained() or _rollout_executor is not None
+    executor = get_rollout_executor(1) if use_rollout_pool else get_projection_executor()
     try:
-        future = loop.run_in_executor(get_projection_executor(), projection_job.run_projection_job, job)
+        future = loop.run_in_executor(executor, projection_job.run_projection_job, job)
         return await asyncio.wait_for(future, timeout=timeout)
     except BrokenProcessPool as exc:
-        _reset_projection_executor()
+        if use_rollout_pool:
+            _reset_rollout_executor()
+        else:
+            _reset_projection_executor()
         return {"error": f"projection worker crashed: {exc}"}
     except asyncio.TimeoutError:
         # The worker may be stuck; recycle it so the next phase starts with a clean process.
-        _reset_projection_executor()
+        if use_rollout_pool:
+            _reset_rollout_executor()
+        else:
+            _reset_projection_executor()
         return {"error": f"projection job timed out after {timeout}s"}

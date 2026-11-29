@@ -738,6 +738,15 @@ class ExperimentManager:
                 fast_rlhf=(self.reward_function is not None and not eval_env),
             )
         else:
+            from train_baselines.utils import BatchedSubprocVecEnv, default_vec_workers
+
+            vec_env_cls = self.vec_env_class
+            vec_env_kwargs = self.vec_env_kwargs
+            n_workers = default_vec_workers()
+            if vec_env_cls is SubprocVecEnv and n_workers > 0 and n_envs > n_workers:
+                vec_env_cls = BatchedSubprocVecEnv
+                vec_env_kwargs = {**(self.vec_env_kwargs or {}), "n_workers": n_workers}
+
             env = make_vec_env(
                 make_env,
                 n_envs=n_envs,
@@ -745,8 +754,8 @@ class ExperimentManager:
                 env_kwargs=env_kwargs,
                 monitor_dir=log_dir,
                 wrapper_class=self.env_wrapper,
-                vec_env_cls=self.vec_env_class,  # type: ignore[arg-type]
-                vec_env_kwargs=self.vec_env_kwargs,
+                vec_env_cls=vec_env_cls,  # type: ignore[arg-type]
+                vec_env_kwargs=vec_env_kwargs,
                 monitor_kwargs=self.monitor_kwargs,
             )
 

@@ -564,6 +564,39 @@ def _batched_subproc_worker(remote, parent_remote, env_fn_wrappers) -> None:
         pass
 
 
+def default_vec_workers() -> int:
+    """Return a memory- and cgroup-safe worker count for BatchedSubprocVecEnv."""
+    env_val = os.environ.get("RLHFBLENDER_VEC_WORKERS")
+    if env_val is not None and env_val != "":
+        try:
+            return max(0, int(env_val))
+        except ValueError:
+            pass
+    # Check Linux cgroup v2 / v1 memory limit
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+            if raw and raw != "max":
+                limit_bytes = int(raw)
+                if 0 < limit_bytes <= (6 << 30):  # <= 6 GiB container
+                    return 2
+        except Exception:
+            continue
+    # Check Linux cgroup v2 / v1 CPU quota
+    cpus = os.cpu_count() or 2
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            parts = f.read().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                q, p = int(parts[0]), int(parts[1])
+                if q > 0 and p > 0:
+                    cpus = min(cpus, max(1, q // p))
+    except Exception:
+        pass
+    return max(1, min(8, cpus - 1 if cpus <= 4 else cpus - 2))
+
+
 class BatchedSubprocVecEnv(VecEnv):
     """PufferLib-inspired VecEnv where K worker processes each step M environments sequentially,
     reducing OS pipe IPC and context-switching overhead by a factor of M.
@@ -734,7 +767,7 @@ def make_vec_metaworld_env(
         vec_env_cls = DummyVecEnv
 
     env_fns = [make_env(i + start_index) for i in range(n_envs)]
-    n_workers = int(os.environ.get("RLHFBLENDER_VEC_WORKERS", "8"))
+    n_workers = default_vec_workers()
     if vec_env_cls is SubprocVecEnv and n_workers > 0 and n_envs > n_workers:
         return BatchedSubprocVecEnv(env_fns, n_workers=n_workers)
     return vec_env_cls(env_fns, **vec_env_kwargs)
