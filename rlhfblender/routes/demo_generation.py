@@ -1163,9 +1163,11 @@ def _resolve_nearest_projected_state(
             continue
 
         dists = np.linalg.norm(coords_2d - target_xy, axis=1)
-        best_global_idx = int(np.argmin(dists))
+        ranked_global_indices = np.argsort(dists)
 
-        offset = 0
+        # Build an index of (ep_num, local_step, ep_len, obs_vec) so we can prefer controllable
+        # non-terminal states when a 2D coordinate is clicked.
+        flat_records: list[tuple[int, int, int, np.ndarray]] = []
         for ep_file in ep_files:
             ep_num = _ep_sort(ep_file)
             try:
@@ -1174,34 +1176,57 @@ def _resolve_nearest_projected_state(
             except Exception:
                 continue
             ep_len = len(obs_arr)
-            if offset <= best_global_idx < offset + ep_len:
-                local_step = best_global_idx - offset
-                obs_vec = obs_arr[local_step]
-                state_path = resolve_artifact_path(
-                    category="env_states",
-                    env_name=environment_id,
-                    benchmark_id=experiment_id,
-                    checkpoint_step=ckpt,
-                    episode_num=ep_num,
-                    start_id=start_id,
-                )
-                if state_path.is_file():
+            for local_step in range(ep_len):
+                flat_records.append((ep_num, local_step, ep_len, obs_arr[local_step]))
+
+        if not flat_records:
+            continue
+
+        is_lunar = _is_lunar_lander_env(environment_id)
+        chosen_record: tuple[int, int, int, np.ndarray] | None = None
+        for idx_raw in ranked_global_indices:
+            g_idx = int(idx_raw)
+            if g_idx < 0 or g_idx >= len(flat_records):
+                continue
+            ep_num, local_step, ep_len, obs_vec = flat_records[g_idx]
+            if is_lunar and obs_vec.size >= 6:
+                # Skip terminal crash frames or states already at the horizontal out-of-bounds edge
+                if local_step >= max(1, ep_len - 2):
+                    continue
+                if abs(float(obs_vec[0])) >= 0.82 or float(obs_vec[1]) <= 0.12 or abs(float(obs_vec[4])) >= 0.65:
+                    continue
+            chosen_record = (ep_num, local_step, ep_len, obs_vec)
+            break
+
+        if chosen_record is None:
+            first_valid = min(int(ranked_global_indices[0]), len(flat_records) - 1)
+            chosen_record = flat_records[max(0, first_valid)]
+
+        ep_num, local_step, _, obs_vec = chosen_record
+        state_path = resolve_artifact_path(
+            category="env_states",
+            env_name=environment_id,
+            benchmark_id=experiment_id,
+            checkpoint_step=ckpt,
+            episode_num=ep_num,
+            start_id=start_id,
+        )
+        if state_path.is_file():
+            try:
+                raw_states = np.load(state_path, allow_pickle=True)
+                s_idx = max(0, min(local_step, len(raw_states) - 1))
+                item = raw_states[s_idx]
+                if isinstance(item, (list, np.ndarray)) and len(item) > 0:
+                    item = item[0]
+                if hasattr(item, "item") and not isinstance(item, dict):
                     try:
-                        raw_states = np.load(state_path, allow_pickle=True)
-                        s_idx = max(0, min(local_step, len(raw_states) - 1))
-                        item = raw_states[s_idx]
-                        if isinstance(item, (list, np.ndarray)) and len(item) > 0:
-                            item = item[0]
-                        if hasattr(item, "item") and not isinstance(item, dict):
-                            try:
-                                item = item.item()
-                            except Exception:
-                                pass
-                        return item, obs_vec
+                        item = item.item()
                     except Exception:
                         pass
-                return {"observation": obs_vec}, obs_vec
-            offset += ep_len
+                return item, obs_vec
+            except Exception:
+                pass
+        return {"observation": obs_vec}, obs_vec
     return None, None
 
 
