@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import threading
@@ -21,13 +22,55 @@ SCOPES = [
 ]
 
 DEFAULT_CREDENTIAL_CANDIDATES = (
+    "token.json",
+    "google-service-account.json",
     "google-ouath-client.json",
     "google-oauth-client.json",
-    "google-service-account.json",
 )
 
 _CLIENT_LOCK = threading.Lock()
 _CACHED_GSPREAD_CLIENTS: dict[str, gspread.Client] = {}
+_ENV_CREDENTIAL_CACHE_PATH = "/tmp/rlhfblender-google-credentials.json"
+
+
+def _materialize_env_credentials_to_file() -> str | None:
+    """
+    Support passing Google credentials directly via environment variables (e.g. from GitLab CI/CD):
+      - GOOGLE_CREDENTIALS_BASE64
+      - GOOGLE_SHEETS_CREDENTIALS
+      - GOOGLE_CREDENTIALS_JSON
+    Accepts a path to an existing file (GitLab 'File' variable), a raw JSON string, or base64-encoded JSON.
+    """
+    for env_key in ("GOOGLE_CREDENTIALS_BASE64", "GOOGLE_SHEETS_CREDENTIALS", "GOOGLE_CREDENTIALS_JSON"):
+        raw = os.environ.get(env_key, "").strip()
+        if not raw:
+            continue
+        if os.path.isfile(raw):
+            return raw
+        json_text: str | None = None
+        if raw.startswith("{"):
+            json_text = raw
+        else:
+            try:
+                decoded = base64.b64decode(raw).decode("utf-8").strip()
+                if decoded.startswith("{"):
+                    json_text = decoded
+            except Exception:
+                json_text = None
+        if not json_text:
+            continue
+        try:
+            json.loads(json_text)
+            with open(_ENV_CREDENTIAL_CACHE_PATH, "w", encoding="utf-8") as f:
+                f.write(json_text)
+            try:
+                os.chmod(_ENV_CREDENTIAL_CACHE_PATH, 0o600)
+            except OSError:
+                pass
+            return _ENV_CREDENTIAL_CACHE_PATH
+        except Exception as exc:
+            print(f"[GoogleSheetsLogger] Invalid JSON in {env_key}: {exc}")
+    return None
 
 
 def resolve_google_credentials_file(explicit_path: str | None = None) -> str | None:
@@ -35,7 +78,15 @@ def resolve_google_credentials_file(explicit_path: str | None = None) -> str | N
     candidates: list[str] = []
     if explicit_path:
         candidates.append(explicit_path)
-    for env_key in ("GOOGLE_CREDENTIALS_FILE", "GOOGLE_OAUTH_CLIENT_FILE", "GOOGLE_SERVICE_ACCOUNT_FILE"):
+    env_materialized = _materialize_env_credentials_to_file()
+    if env_materialized:
+        candidates.append(env_materialized)
+    for env_key in (
+        "GOOGLE_CREDENTIALS_FILE",
+        "GOOGLE_OAUTH_TOKEN_FILE",
+        "GOOGLE_OAUTH_CLIENT_FILE",
+        "GOOGLE_SERVICE_ACCOUNT_FILE",
+    ):
         env_val = os.environ.get(env_key, "").strip()
         if env_val:
             candidates.append(env_val)
@@ -102,13 +153,19 @@ def authenticate_gspread_client(credentials_file: str) -> gspread.Client:
                     print(f"[GoogleSheetsLogger] Could not load cached token from {candidate_token}: {exc}")
 
         if not creds or not creds.valid:
+            is_headless = (
+                os.environ.get("GOOGLE_OAUTH_HEADLESS", "0").strip().lower() in {"1", "true", "yes"}
+                or bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
+            )
             if creds and creds.expired and creds.refresh_token:
                 creds.refresh(Request())
-            elif os.environ.get("GOOGLE_OAUTH_HEADLESS", "0").strip().lower() in {"1", "true", "yes"}:
+            elif is_headless:
                 raise RuntimeError(
-                    f"OAuth client file '{credentials_file}' requires an authorized user token ('{token_file}'), "
-                    "but GOOGLE_OAUTH_HEADLESS=1 is set. Run `python -m rlhfblender.logger.google_sheets_logger --auth` "
-                    "once locally to generate token.json and mount it into the container."
+                    f"OAuth client file '{credentials_file}' requires an authorized user token ('token.json'), "
+                    "which cannot be generated interactively inside a headless container. "
+                    "Run `.venv/bin/python -m rlhfblender.logger.google_sheets_logger --auth` once locally to "
+                    "generate `token.json`, then save the contents of `token.json` in the GitLab CI/CD variable "
+                    "`GOOGLE_SHEETS_CREDENTIALS`."
                 )
             else:
                 oauth_port = int(os.environ.get("GOOGLE_OAUTH_LOCAL_PORT", "0"))
@@ -402,5 +459,16 @@ if __name__ == "__main__":
         raise SystemExit("No Google credentials file found (expected google-ouath-client.json or google-oauth-client.json).")
     print(f"Authenticating using credentials file: {cred_path}")
     client = authenticate_gspread_client(cred_path)
-    print("Successfully authenticated Google Sheets client! Cached token written to token.json.")
+    print("Successfully authenticated Google Sheets client!")
+    token_out_path = os.environ.get("GOOGLE_OAUTH_TOKEN_FILE", "token.json")
+    if os.path.isfile(token_out_path):
+        with open(token_out_path, "rb") as tf:
+            b64_token = base64.b64encode(tf.read()).decode("ascii")
+        print(f"\nCached authorized user token written to: {token_out_path}")
+        print("\nTo activate Google Sheets logging in GitLab CI / Kubernetes:")
+        print("  1. Go to your GitLab deployment repo -> Settings -> CI/CD -> Variables")
+        print("  2. Add variable Key: GOOGLE_SHEETS_CREDENTIALS")
+        print("  3. Paste either the raw JSON contents of token.json OR this single-line Base64 value:\n")
+        print(b64_token)
+        print()
 
