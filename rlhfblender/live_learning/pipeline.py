@@ -310,6 +310,32 @@ class _ProgressCallback:
         return ProgressCallback()
 
 
+def _ensure_vec_env_reset(rl_agent) -> None:
+    """Ensure every Monitor sub-env is reset before SB3 collect_rollouts steps it."""
+    env = getattr(rl_agent, "env", None)
+    if env is None:
+        return
+    needs_reset = getattr(rl_agent, "_last_obs", None) is None
+    if not needs_reset:
+        try:
+            unwrapped_envs = getattr(env, "envs", None)
+            if unwrapped_envs:
+                for sub_env in unwrapped_envs:
+                    cur = sub_env
+                    while cur is not None:
+                        if getattr(cur, "needs_reset", False):
+                            needs_reset = True
+                            break
+                        cur = getattr(cur, "env", None)
+                    if needs_reset:
+                        break
+        except Exception:
+            pass
+    if needs_reset:
+        rl_agent._last_obs = env.reset()
+        rl_agent._last_episode_starts = np.ones((env.num_envs,), dtype=bool)
+
+
 def train_rl_agent(drlhf, total_steps: int, progress: dict[str, Any] | None = None) -> None:
     """
     Train the RL agent for ``total_steps`` additional steps on the learned reward.
@@ -328,6 +354,8 @@ def train_rl_agent(drlhf, total_steps: int, progress: dict[str, Any] | None = No
         torch.distributions.Distribution.set_default_validate_args(False)
     except (ValueError, ImportError):
         pass
+
+    _ensure_vec_env_reset(drlhf.rl_agent)
 
     # On the first RLHF phase after loading a ground-truth pretrained checkpoint, reset VecNormalize's
     # return running variance (which otherwise carries the ground-truth reward scale, e.g. std ~32.3)
@@ -356,9 +384,14 @@ def train_rl_agent(drlhf, total_steps: int, progress: dict[str, Any] | None = No
             finally:
                 for param, req in actor_params:
                     param.requires_grad = req
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[live-learning] critic warmup skipped due to error: {exc}")
+            try:
+                drlhf.rl_agent._last_obs = None
+            except Exception:
+                pass
 
+    _ensure_vec_env_reset(drlhf.rl_agent)
     callback = _ProgressCallback.create(progress, total_steps) if progress is not None else None
     drlhf.rl_agent.learn(total_timesteps=int(total_steps), reset_num_timesteps=False, callback=callback)
     if progress is not None:

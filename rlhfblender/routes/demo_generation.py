@@ -951,18 +951,276 @@ def _coerce_optional_int(value: Any) -> int | None:
         return None
 
 
+def _is_lunar_lander_env(environment_id: str | None) -> bool:
+    return "lunarlander" in str(environment_id or "").lower().replace("_", "").replace("-", "")
+
+
+def _lunar_state_from_observation(obs_vec: Any, base_state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Reconstruct a JSON-serializable LunarLander physics state from an 8D observation vector."""
+    VIEWPORT_W = 600.0
+    VIEWPORT_H = 400.0
+    SCALE = 30.0
+    FPS = 50.0
+    LEG_AWAY = 20.0
+    LEG_DOWN = 18.0
+
+    W = VIEWPORT_W / SCALE
+    H = VIEWPORT_H / SCALE
+    half_w = W / 2.0
+    half_h = H / 2.0
+    helipad_y = float((base_state or {}).get("helipad_y") or (H / 4.0))
+    helipad_x1 = float((base_state or {}).get("helipad_x1") or (W / 10.0 * 4.0))
+    helipad_x2 = float((base_state or {}).get("helipad_x2") or (W / 10.0 * 6.0))
+
+    obs_arr = np.asarray(obs_vec, dtype=float).reshape(-1)
+    if obs_arr.size < 6:
+        obs_arr = np.zeros(8, dtype=float)
+    pos_x = float(obs_arr[0]) * half_w + half_w
+    pos_y = float(obs_arr[1]) * half_h + helipad_y + (LEG_DOWN / SCALE)
+    vel_x = float(obs_arr[2]) * FPS / half_w
+    vel_y = float(obs_arr[3]) * FPS / half_h
+    angle = float(obs_arr[4])
+    ang_vel = float(obs_arr[5]) * FPS / 20.0
+    leg0_contact = bool(obs_arr[6] >= 0.5) if obs_arr.size > 6 else False
+    leg1_contact = bool(obs_arr[7] >= 0.5) if obs_arr.size > 7 else False
+
+    leg_offset = LEG_AWAY / SCALE
+    out: dict[str, Any] = {
+        "lander": {
+            "position": [pos_x, pos_y],
+            "angle": angle,
+            "linearVelocity": [vel_x, vel_y],
+            "angularVelocity": ang_vel,
+        },
+        "legs": [
+            {
+                "position": [pos_x + leg_offset, pos_y - (LEG_DOWN / SCALE) * 0.5],
+                "angle": angle - 0.05,
+                "ground_contact": leg0_contact,
+            },
+            {
+                "position": [pos_x - leg_offset, pos_y - (LEG_DOWN / SCALE) * 0.5],
+                "angle": angle + 0.05,
+                "ground_contact": leg1_contact,
+            },
+        ],
+        "helipad_y": helipad_y,
+        "helipad_x1": helipad_x1,
+        "helipad_x2": helipad_x2,
+        "prev_shaping": (base_state or {}).get("prev_shaping"),
+        "sky_polys": (base_state or {}).get("sky_polys") or [],
+        "observation": [float(v) for v in obs_arr[:8]] if obs_arr.size >= 8 else [float(v) for v in obs_arr],
+    }
+    return out
+
+
+def _serialize_lunar_state(state_payload: Any, fallback_obs: Any = None) -> dict[str, Any]:
+    """Normalize a saved LunarLander state dict (or observation vector) for the browser widget."""
+    obs_candidate = fallback_obs
+    inner = state_payload
+    if isinstance(state_payload, dict):
+        if obs_candidate is None and state_payload.get("observation") is not None:
+            obs_candidate = state_payload.get("observation")
+        if isinstance(state_payload.get("state"), dict):
+            inner = state_payload["state"]
+    if isinstance(inner, dict) and isinstance(inner.get("lander"), dict):
+        lander = inner["lander"]
+        pos = list(np.asarray(lander.get("position", [10.0, 13.33]), dtype=float).reshape(-1)[:2])
+        vel = list(np.asarray(lander.get("linearVelocity", [0.0, 0.0]), dtype=float).reshape(-1)[:2])
+        angle = float(lander.get("angle", 0.0))
+        ang_vel = float(lander.get("angularVelocity", 0.0))
+        legs_raw = inner.get("legs") or []
+        legs_out = []
+        for idx, leg in enumerate(legs_raw[:2]):
+            leg_pos = list(
+                np.asarray(
+                    leg.get("position", [pos[0] + (1 if idx == 0 else -1) * (20.0 / 30.0), pos[1]]),
+                    dtype=float,
+                ).reshape(-1)[:2]
+            )
+            legs_out.append(
+                {
+                    "position": [float(leg_pos[0]), float(leg_pos[1])],
+                    "angle": float(leg.get("angle", angle + (-0.05 if idx == 0 else 0.05))),
+                    "ground_contact": bool(leg.get("ground_contact", False)),
+                }
+            )
+        while len(legs_out) < 2:
+            sign = 1 if len(legs_out) == 0 else -1
+            legs_out.append(
+                {
+                    "position": [float(pos[0] + sign * (20.0 / 30.0)), float(pos[1])],
+                    "angle": float(angle - 0.05 * sign),
+                    "ground_contact": False,
+                }
+            )
+        helipad_y = float(inner.get("helipad_y", 400.0 / 30.0 / 4.0))
+        helipad_x1 = float(inner.get("helipad_x1", 600.0 / 30.0 * 0.4))
+        helipad_x2 = float(inner.get("helipad_x2", 600.0 / 30.0 * 0.6))
+        half_w = 600.0 / 30.0 / 2.0
+        half_h = 400.0 / 30.0 / 2.0
+        if obs_candidate is not None:
+            obs_list = [float(x) for x in np.asarray(obs_candidate, dtype=float).reshape(-1)[:8]]
+        else:
+            obs_list = [
+                (pos[0] - half_w) / half_w,
+                (pos[1] - (helipad_y + 18.0 / 30.0)) / half_h,
+                vel[0] * half_w / 50.0,
+                vel[1] * half_h / 50.0,
+                angle,
+                20.0 * ang_vel / 50.0,
+                1.0 if legs_out[0]["ground_contact"] else 0.0,
+                1.0 if legs_out[1]["ground_contact"] else 0.0,
+            ]
+        sky_polys_raw = inner.get("sky_polys") or []
+        sky_polys = [
+            [[float(pt[0]), float(pt[1])] for pt in poly]
+            for poly in sky_polys_raw
+            if isinstance(poly, (list, tuple)) and len(poly) >= 2
+        ]
+        prev_shaping = inner.get("prev_shaping")
+        return {
+            "lander": {
+                "position": [float(pos[0]), float(pos[1])],
+                "angle": angle,
+                "linearVelocity": [float(vel[0]), float(vel[1])],
+                "angularVelocity": ang_vel,
+            },
+            "legs": legs_out,
+            "helipad_y": helipad_y,
+            "helipad_x1": helipad_x1,
+            "helipad_x2": helipad_x2,
+            "prev_shaping": float(prev_shaping) if prev_shaping is not None else None,
+            "sky_polys": sky_polys,
+            "observation": obs_list,
+        }
+    if obs_candidate is not None:
+        return _lunar_state_from_observation(obs_candidate, inner if isinstance(inner, dict) else None)
+    if isinstance(inner, (list, tuple, np.ndarray)):
+        return _lunar_state_from_observation(inner)
+    return _lunar_state_from_observation(np.zeros(8, dtype=float))
+
+
+def _resolve_nearest_projected_state(
+    environment_id: str,
+    experiment_id: int | None,
+    checkpoint: int | None,
+    coordinate_values: list[float],
+    projection_method: str = "PCA",
+    start_id: int = 0,
+) -> tuple[Any, np.ndarray | None]:
+    """
+    Fallback when no pre-trained InverseStateProjectionHandler (.pkl) exists (e.g. live learning):
+    locate the nearest projected state in the current (or latest) checkpoint's 2D projection and
+    return its saved ``(env_state, observation)``.
+    """
+    if experiment_id is None:
+        return None, None
+    from rlhfblender.utils.benchmark_paths import build_projection_hash
+
+    candidate_checkpoints: list[int] = []
+    if checkpoint is not None:
+        candidate_checkpoints.append(int(checkpoint))
+    for ckpt in (0, 1, 2, 3, 4, 5):
+        if ckpt not in candidate_checkpoints:
+            candidate_checkpoints.append(ckpt)
+
+    target_xy = np.asarray(coordinate_values, dtype=np.float32).reshape(1, 2)
+    env_clean = process_env_name(environment_id)
+
+    for ckpt in candidate_checkpoints:
+        coords_2d: np.ndarray | None = None
+        proj_hash = build_projection_hash(env_clean, experiment_id, ckpt, projection_method, start_id)
+        json_path = Path("data") / "saved_projections" / f"{proj_hash}.json"
+        if json_path.is_file():
+            try:
+                with json_path.open("r", encoding="utf-8") as f:
+                    pdata = json.load(f)
+                raw_pts = pdata.get("projection")
+                if isinstance(raw_pts, list) and len(raw_pts) > 0:
+                    coords_2d = np.asarray(raw_pts, dtype=np.float32)[:, :2]
+            except Exception:
+                coords_2d = None
+        if coords_2d is None:
+            ref_ds = _load_reference_projection_dataset(environment_id, experiment_id, ckpt, projection_method, start_id)
+            if ref_ds is not None:
+                _, coords_2d = ref_ds
+        if coords_2d is None or coords_2d.shape[0] == 0:
+            continue
+
+        ep_dir = _find_episode_directory(environment_id, experiment_id, ckpt, start_id=start_id)
+        if ep_dir is None:
+            continue
+
+        def _ep_sort(p: Path) -> int:
+            try:
+                return int(p.stem.split("_")[-1])
+            except Exception:
+                return 10**9
+
+        ep_files = sorted(ep_dir.glob("benchmark_*.npz"), key=_ep_sort)
+        if not ep_files:
+            continue
+
+        dists = np.linalg.norm(coords_2d - target_xy, axis=1)
+        best_global_idx = int(np.argmin(dists))
+
+        offset = 0
+        for ep_file in ep_files:
+            ep_num = _ep_sort(ep_file)
+            try:
+                with np.load(ep_file, allow_pickle=True) as ep_npz:
+                    obs_arr = _normalize_obs_for_projection(ep_npz["obs"])
+            except Exception:
+                continue
+            ep_len = len(obs_arr)
+            if offset <= best_global_idx < offset + ep_len:
+                local_step = best_global_idx - offset
+                obs_vec = obs_arr[local_step]
+                state_path = resolve_artifact_path(
+                    category="env_states",
+                    env_name=environment_id,
+                    benchmark_id=experiment_id,
+                    checkpoint_step=ckpt,
+                    episode_num=ep_num,
+                    start_id=start_id,
+                )
+                if state_path.is_file():
+                    try:
+                        raw_states = np.load(state_path, allow_pickle=True)
+                        s_idx = max(0, min(local_step, len(raw_states) - 1))
+                        item = raw_states[s_idx]
+                        if isinstance(item, (list, np.ndarray)) and len(item) > 0:
+                            item = item[0]
+                        if hasattr(item, "item") and not isinstance(item, dict):
+                            try:
+                                item = item.item()
+                            except Exception:
+                                pass
+                        return item, obs_vec
+                    except Exception:
+                        pass
+                return {"observation": obs_vec}, obs_vec
+            offset += ep_len
+    return None, None
+
+
 @router.post("/browser_demo_initial_state")
 async def browser_demo_initial_state(request: Request):
-    """Resolve one qpos/qvel state used to start an in-browser MuJoCo session."""
+    """Resolve one initial state used to start an in-browser MuJoCo or LunarLander session."""
     params = await request.json()
     environment_id = params.get("environment_id")
     experiment_id = _coerce_optional_int(params.get("experiment_id"))
     checkpoint = _coerce_optional_int(params.get("checkpoint"))
     coordinate = params.get("coordinate")
+    start_id = normalize_start_id(params.get("start_id", 0))
     state_payload: Any = None
+    fallback_obs: np.ndarray | None = None
 
     if not environment_id:
         raise HTTPException(status_code=400, detail="environment_id is required")
+
+    is_lunar = _is_lunar_lander_env(environment_id)
 
     if coordinate is not None:
         if isinstance(coordinate, dict):
@@ -982,19 +1240,33 @@ async def browser_demo_initial_state(request: Request):
             params.get("projection_method") or "PCA",
             checkpoint_step=checkpoint,
         )
-        if state_handler is None:
+        if state_handler is not None:
+            try:
+                state_payload = state_handler.predict(
+                    np.asarray([coordinate_values], dtype=np.float32),
+                )[0]
+            except Exception:
+                state_payload = None
+        if state_payload is None:
+            state_payload, fallback_obs = _resolve_nearest_projected_state(
+                environment_id,
+                experiment_id,
+                checkpoint,
+                [float(coordinate_values[0]), float(coordinate_values[1])],
+                projection_method=params.get("projection_method") or "PCA",
+                start_id=start_id,
+            )
+        if state_payload is None and not is_lunar:
             raise HTTPException(status_code=404, detail="No inverse state projection model found")
-        state_payload = state_handler.predict(
-            np.asarray([coordinate_values], dtype=np.float32),
-        )[0]
     else:
         benchmark_id = _coerce_optional_int(params.get("benchmark_id"))
         if benchmark_id is None:
             benchmark_id = experiment_id
         episode_num = _coerce_optional_int(params.get("episode_num"))
-        start_id = normalize_start_id(params.get("start_id", 0))
         step = _coerce_optional_int(params.get("step"))
         if benchmark_id is None or checkpoint is None or episode_num is None:
+            if is_lunar:
+                return {"state": _serialize_lunar_state(None)}
             raise HTTPException(status_code=400, detail="episode, benchmark, and checkpoint are required")
         state_path = resolve_artifact_path(
             category="env_states",
@@ -1004,21 +1276,38 @@ async def browser_demo_initial_state(request: Request):
             episode_num=episode_num,
             start_id=start_id,
         )
-        if not state_path.is_file():
-            raise HTTPException(status_code=404, detail="Initial trajectory state file not found")
-        raw_states = np.load(state_path, allow_pickle=True)
-        state_index = max(0, min(step or 0, len(raw_states) - 1))
-        raw_state = raw_states[state_index]
-        state_item = raw_state[0] if isinstance(raw_state, (list, np.ndarray)) and len(raw_state) > 0 else raw_state
-        if hasattr(state_item, "item") and not isinstance(state_item, dict):
+        ep_path = resolve_artifact_path(
+            category="episodes",
+            env_name=environment_id,
+            benchmark_id=benchmark_id,
+            checkpoint_step=checkpoint,
+            episode_num=episode_num,
+            start_id=start_id,
+        )
+        if ep_path.is_file():
             try:
-                state_item = state_item.item()
+                with np.load(ep_path, allow_pickle=True) as ep_npz:
+                    if "obs" in ep_npz and len(ep_npz["obs"]) > 0:
+                        obs_idx = max(0, min(step or 0, len(ep_npz["obs"]) - 1))
+                        fallback_obs = np.asarray(ep_npz["obs"][obs_idx], dtype=float)
             except Exception:
                 pass
-        if isinstance(state_item, dict):
-            state_payload = state_item.get("state") if isinstance(state_item.get("state"), dict) else state_item
-        else:
-            state_payload = None
+        if state_path.is_file():
+            raw_states = np.load(state_path, allow_pickle=True)
+            state_index = max(0, min(step or 0, len(raw_states) - 1))
+            raw_state = raw_states[state_index]
+            state_item = raw_state[0] if isinstance(raw_state, (list, np.ndarray)) and len(raw_state) > 0 else raw_state
+            if hasattr(state_item, "item") and not isinstance(state_item, dict):
+                try:
+                    state_item = state_item.item()
+                except Exception:
+                    pass
+            state_payload = state_item
+        elif not is_lunar:
+            raise HTTPException(status_code=404, detail="Initial trajectory state file not found")
+
+    if is_lunar:
+        return {"state": _serialize_lunar_state(state_payload, fallback_obs=fallback_obs)}
 
     if isinstance(state_payload, dict) and isinstance(state_payload.get("state"), dict):
         state_payload = state_payload["state"]
@@ -1033,7 +1322,7 @@ async def browser_demo_initial_state(request: Request):
 
 @router.post("/save_browser_demo")
 async def save_browser_demo(request: Request):
-    """Save a complete browser-recorded MuJoCo or Text RL trajectory without rendered MP4 frames."""
+    """Save a complete browser-recorded MuJoCo, LunarLander, or Text RL trajectory."""
     params = await request.json()
     try:
         experiment_id = _coerce_optional_int(params.get("experiment_id"))
@@ -1042,7 +1331,11 @@ async def save_browser_demo(request: Request):
             if experiment_id is not None
             else None
         )
-        demo_payload = params.get("browser_mujoco_demo") or params.get("browser_text_demo")
+        demo_payload = (
+            params.get("browser_mujoco_demo")
+            or params.get("browser_lunar_demo")
+            or params.get("browser_text_demo")
+        )
         demo_number, saved_path, artifacts = _save_browser_mujoco_payload(
             session_id=params["session_id"],
             experiment_id=experiment_id,
@@ -1859,16 +2152,30 @@ async def coordinate_to_render(request: Request):
         meta_path, state_handler, method, model_path, _ = _find_joint_projection_metadata(
             env_id, exp_id, "PCA", checkpoint_step=None
         )
-        if not state_handler:
+        target_state = None
+        if state_handler:
+            try:
+                predicted_states = state_handler.predict(coordinates.astype(np.float32))
+                if predicted_states:
+                    target_state = predicted_states[0]
+            except Exception:
+                target_state = None
+
+        if target_state is None:
+            resolved_state, _ = _resolve_nearest_projected_state(
+                env_id,
+                _coerce_optional_int(exp_id),
+                _coerce_optional_int(request_data.get("checkpoint")),
+                [float(coordinates[0, 0]), float(coordinates[0, 1])],
+                projection_method="PCA",
+            )
+            if isinstance(resolved_state, dict):
+                target_state = resolved_state.get("state") if "state" in resolved_state else resolved_state
+            else:
+                target_state = resolved_state
+
+        if target_state is None:
             raise HTTPException(status_code=404, detail="No inverse state projection model found")
-
-        predicted_states = state_handler.predict(coordinates.astype(np.float32))
-
-        if not predicted_states:
-            raise HTTPException(status_code=500, detail="Failed to predict states from coordinates")
-
-        # Use the first predicted state
-        target_state = predicted_states[0]
 
         print(f"Predicted state from coordinates {coordinates.tolist()}: {target_state}")
 

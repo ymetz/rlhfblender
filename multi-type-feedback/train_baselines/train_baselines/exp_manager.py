@@ -698,7 +698,6 @@ class ExperimentManager:
 
         if "metaworld" not in self.env_name:
             spec = gym.spec(self.env_name.gym_id)
-            self.monitor_kwargs = dict(info_keywords=("success",))
 
         # Define make_env here, so it works with subprocesses
         # when the registry was modified with `--gym-packages`

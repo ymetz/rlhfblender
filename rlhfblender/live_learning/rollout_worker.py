@@ -87,16 +87,35 @@ def warmup(env_name: str, env_kwargs: dict | None, seed: int | None, render: boo
     return time.time() - start
 
 
+_WORKING_VIDEO_CODEC: str | None = None
+
+
 def _encode_video(renders: np.ndarray, path: str, fps: int | None = None) -> None:
+    global _WORKING_VIDEO_CODEC
+    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
+    os.environ.setdefault("OPENCV_LOG_LEVEL", "OFF")
     import cv2
+
+    try:
+        cv2.setLogLevel(0)
+    except Exception:
+        pass
 
     if renders is None or len(renders) == 0:
         return
     if fps is None:
         fps = 1 if len(renders) <= 10 else (8 if len(renders) <= 45 else 24)
     height, width = renders.shape[1], renders.shape[2]
-    out = cv2.VideoWriter(f"{path}.mp4", cv2.VideoWriter_fourcc(*"avc1"), fps, (width, height))
-    if not out.isOpened():
+    codecs = [_WORKING_VIDEO_CODEC] if _WORKING_VIDEO_CODEC else ["avc1", "mp4v"]
+    out = None
+    for codec in codecs:
+        writer = cv2.VideoWriter(f"{path}.mp4", cv2.VideoWriter_fourcc(*codec), fps, (width, height))
+        if writer.isOpened():
+            _WORKING_VIDEO_CODEC = codec
+            out = writer
+            break
+        writer.release()
+    if out is None:
         out = cv2.VideoWriter(f"{path}.mp4", cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
     for render in renders:
         out.write(cv2.cvtColor(np.ascontiguousarray(render), cv2.COLOR_RGB2BGR))

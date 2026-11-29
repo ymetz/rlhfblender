@@ -1082,32 +1082,39 @@ def _adaptive_video_fps(num_frames: int, default_fps: int = 24) -> int:
     return default_fps
 
 
+_WORKING_VIDEO_CODEC: str | None = None
+
+
 def encode_video(renders: np.ndarray, path: str, fps: int | None = None) -> None:
     """Encodes renders into a .mp4 video and saves it at path."""
+    global _WORKING_VIDEO_CODEC
+    if renders is None or len(renders) == 0:
+        return
     if fps is None:
         fps = _adaptive_video_fps(len(renders))
-    # Create video in H264 format
+    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
+    os.environ.setdefault("OPENCV_LOG_LEVEL", "OFF")
     try:
-        out = cv2.VideoWriter(
-            f"{path}.mp4",
-            cv2.VideoWriter_fourcc(*"avc1"),
-            fps,
-            (renders.shape[2], renders.shape[1]),
-        )
+        cv2.setLogLevel(0)
     except Exception:
-        print("AVC1 codec not available, using MP4V codec instead.")
+        pass
+    size = (renders.shape[2], renders.shape[1])
+    codecs = [_WORKING_VIDEO_CODEC] if _WORKING_VIDEO_CODEC else ["avc1", "mp4v"]
+    out = None
+    for codec in codecs:
         try:
-            out = cv2.VideoWriter(
-                f"{path}.mp4",
-                cv2.VideoWriter_fourcc(*"mp4v"),
-                fps,
-                (renders.shape[2], renders.shape[1]),
-            )
-        except Exception as e:
-            print(f"Error creating video writer: {e}")
+            writer = cv2.VideoWriter(f"{path}.mp4", cv2.VideoWriter_fourcc(*codec), fps, size)
+            if writer.isOpened():
+                _WORKING_VIDEO_CODEC = codec
+                out = writer
+                break
+            writer.release()
+        except Exception:
+            continue
+    if out is None:
+        out = cv2.VideoWriter(f"{path}.mp4", cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
     for render in renders:
-        # Convert to BGR
-        render = cv2.cvtColor(render, cv2.COLOR_RGB2BGR)
+        render = cv2.cvtColor(np.ascontiguousarray(render), cv2.COLOR_RGB2BGR)
         out.write(render)
     out.release()
 

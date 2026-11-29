@@ -66,6 +66,10 @@ class LunarLanderSaveLoadWrapper(gym.Wrapper):
             "helipad_y": float(self.unwrapped.helipad_y),
             "helipad_x1": float(getattr(self.unwrapped, "helipad_x1", 0.0)),
             "helipad_x2": float(getattr(self.unwrapped, "helipad_x2", 0.0)),
+            "sky_polys": [
+                [[float(pt[0]), float(pt[1])] for pt in poly]
+                for poly in (getattr(self.unwrapped, "sky_polys", None) or [])
+            ],
         }
         return state
 
@@ -79,6 +83,46 @@ class LunarLanderSaveLoadWrapper(gym.Wrapper):
             raise ValueError("No state provided for loading.")
         if self.unwrapped.lander is None:
             self.env.reset()
+
+        # Support loading from an 8D observation vector (e.g. predicted from 2D coordinates)
+        if not isinstance(state, dict) or "lander" not in state:
+            obs_vec = state.get("observation") if isinstance(state, dict) else state
+            obs_arr = np.asarray(obs_vec, dtype=float).reshape(-1)
+            if obs_arr.size < 6:
+                raise ValueError("Invalid LunarLander state payload.")
+            half_w = self.VIEWPORT_W / self.SCALE / 2.0
+            half_h = self.VIEWPORT_H / self.SCALE / 2.0
+            helipad_y = float(getattr(self.unwrapped, "helipad_y", (self.VIEWPORT_H / self.SCALE) / 4.0))
+            pos_x = float(obs_arr[0]) * half_w + half_w
+            pos_y = float(obs_arr[1]) * half_h + helipad_y + (self.LEG_DOWN / self.SCALE)
+            vel_x = float(obs_arr[2]) * self.FPS / half_w
+            vel_y = float(obs_arr[3]) * self.FPS / half_h
+            angle = float(obs_arr[4])
+            ang_vel = float(obs_arr[5]) * self.FPS / 20.0
+            leg0_contact = bool(obs_arr[6] >= 0.5) if obs_arr.size > 6 else False
+            leg1_contact = bool(obs_arr[7] >= 0.5) if obs_arr.size > 7 else False
+            leg_away = 20.0 / self.SCALE
+            state = {
+                "lander": {
+                    "position": (pos_x, pos_y),
+                    "angle": angle,
+                    "linearVelocity": (vel_x, vel_y),
+                    "angularVelocity": ang_vel,
+                },
+                "legs": [
+                    {
+                        "position": (pos_x + leg_away, pos_y),
+                        "angle": angle - 0.05,
+                        "ground_contact": leg0_contact,
+                    },
+                    {
+                        "position": (pos_x - leg_away, pos_y),
+                        "angle": angle + 0.05,
+                        "ground_contact": leg1_contact,
+                    },
+                ],
+                "helipad_y": helipad_y,
+            }
 
         if "helipad_y" in state:
             self.unwrapped.helipad_y = float(state["helipad_y"])
