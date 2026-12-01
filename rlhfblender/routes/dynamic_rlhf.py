@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import importlib
 import os
 import random
@@ -205,6 +206,7 @@ async def _ensure_gym_env_registered(env_id: str) -> None:
 
 # Session states in which a training iteration is still running
 RUNNING_STATES = {
+    "queued",
     "initializing",
     "starting",
     "training",
@@ -222,7 +224,8 @@ RUNNING_STATES = {
 
 PROGRESS_MAPPING = {
     "idle": 0.0,
-    "initializing": 0.02,
+    "queued": 0.03,
+    "initializing": 0.04,
     "starting": 0.05,
     "training": 0.1,
     "collecting_initial_data": 0.2,
@@ -241,6 +244,7 @@ PROGRESS_MAPPING = {
 
 STATUS_MESSAGES = {
     "idle": "No training in progress",
+    "queued": "Waiting in training queue...",
     "initializing": "Initializing the learning agent...",
     "starting": "Initializing training iteration...",
     "training": "Training in progress...",
@@ -510,9 +514,15 @@ async def initialize_dynamic_rlhf_session(
 
     has_initial_data = False
     drlhf = None
-    if resume_from_checkpoint is not None and resume_from_checkpoint > 0:
+    if resume_from_checkpoint is not None and resume_from_checkpoint >= 0:
         print(f"Attempting to resume from checkpoint {resume_from_checkpoint}")
-        drlhf = await load_full_checkpoint(session_id, exp, resume_from_checkpoint)
+        drlhf = await load_full_checkpoint(
+            session_id,
+            exp,
+            resume_from_checkpoint,
+            rl_hyperparams=rl_hyperparams,
+            vec_env_type=vec_env_type,
+        )
         if drlhf is not None:
             has_initial_data = True
             print(f"Successfully loaded complete DynamicRLHF state from checkpoint {resume_from_checkpoint}")
@@ -526,13 +536,15 @@ async def initialize_dynamic_rlhf_session(
             print("Starting with fresh untrained models")
         drlhf = await asyncio.to_thread(_build)
 
+    now = time.time()
     session_data = {
         "drlhf": drlhf,
         "experiment_id": exp.id,
         "env_name": exp.env_id,
         "algorithm": exp.algorithm,
         "status": "initialized",
-        "created_at": time.time(),
+        "created_at": now,
+        "last_active_at": now,
         "phase": resume_from_checkpoint if resume_from_checkpoint is not None else 0,
         "training_step": resume_from_checkpoint if resume_from_checkpoint is not None else 0,
         "save_path": session_folder,
@@ -549,37 +561,49 @@ async def initialize_dynamic_rlhf_session(
     return session_data
 
 
-async def load_full_checkpoint(session_id: str, experiment: Experiment, checkpoint: int):
+async def load_full_checkpoint(
+    session_id: str,
+    experiment: Experiment,
+    checkpoint: int,
+    rl_hyperparams: dict[str, Any] | None = None,
+    vec_env_type: str | None = None,
+):
     """
     Load a complete DynamicRLHF checkpoint using the existing save/load functionality.
-
-    Args:
-        session_id: Session ID for path construction
-        experiment: Experiment object
-        checkpoint: Checkpoint number to load from
-
-    Returns:
-        Loaded DynamicRLHF instance or None if loading failed
     """
     try:
-        # Construct the checkpoint path - this should match where save() puts the files
         checkpoint_path = f"dynamic_rlhf_models/{session_id}_checkpoint_{checkpoint}"
+        state_file = f"{checkpoint_path}_state.pkl"
 
-        if not os.path.exists(checkpoint_path):
-            print(f"Checkpoint directory not found: {checkpoint_path}")
+        if not os.path.exists(checkpoint_path) and not os.path.exists(state_file):
+            print(f"Checkpoint not found: {checkpoint_path}")
             return None
 
         print(f"Loading DynamicRLHF checkpoint from: {checkpoint_path}")
 
         def _load():
-            # Create ExperimentManager for the loaded instance (same as in initialization)
+            _register_builtin_custom_envs()
+            merged_hp = dict(effective_rl_hyperparams(experiment.algorithm, rl_hyperparams, env_id=experiment.env_id) or {})
+            env_cfg = dict(experiment.environment_config or {})
+            obs_norm_cfg = env_cfg.get("observation_normalization")
+            if isinstance(obs_norm_cfg, dict) and obs_norm_cfg.get("enabled", True):
+                merged_hp["env_wrapper"] = [
+                    {"rlhfblender.utils.obs_normalization.StructuredObsNormWrapper": {"config": obs_norm_cfg}}
+                ]
+            resolved_vec_type = (
+                vec_env_type
+                if vec_env_type in {"dummy", "subproc"}
+                else default_vec_env_type(experiment.env_id)
+            )
             exp_manager = ExperimentManager(
                 args=SimpleNamespace(),
                 algo=experiment.algorithm.lower(),
                 env_id=experiment.env_id,
-                log_folder=f"dynamic_rlhf_models/{session_id}",
+                log_folder=f"dynamic_rlhf_models/{_sanitize_name(session_id)}",
+                eval_freq=-1,
+                vec_env_type=resolved_vec_type,
+                hyperparams=merged_hp or None,
             )
-            # Use the existing load method
             return DynamicRLHF.load(load_path=checkpoint_path, oracle=None, exp_manager=exp_manager)
 
         drlhf = await asyncio.to_thread(_load)
@@ -594,13 +618,25 @@ async def load_full_checkpoint(session_id: str, experiment: Experiment, checkpoi
 
 @router.get("/config", response_model=dict[str, Any])
 async def get_dynamic_rlhf_config():
-    """Server-side defaults for the live learning loop (used by the UI to pick the training mode)."""
+    """Server-side defaults and live queue metrics for the live learning loop."""
+    seen_ids: set[int] = set()
+    warm_sessions = 0
+    for s in active_rlhf_sessions.values():
+        if id(s) not in seen_ids:
+            seen_ids.add(id(s))
+            if s.get("drlhf") is not None:
+                warm_sessions += 1
     return {
         "simulate_training": is_simulation_mode(),
         "default_rollout_workers": pipeline.default_num_rollout_workers(DEFAULT_TRAJECTORIES_PER_PHASE),
         "default_trajectories_per_phase": DEFAULT_TRAJECTORIES_PER_PHASE,
         "default_phase1_comparisons": DEFAULT_PHASE1_COMPARISONS,
         "default_subsequent_comparisons": DEFAULT_SUBSEQUENT_COMPARISONS,
+        "max_concurrent_trainings": max_concurrent_trainings(),
+        "max_in_memory_sessions": max_in_memory_sessions(),
+        "active_trainings": len(_training_active_sessions),
+        "queued_trainings": len(_training_waiting_sessions),
+        "in_memory_sessions": warm_sessions,
     }
 
 
@@ -794,27 +830,211 @@ class FeedbackItem(BaseModel):
     metadata: dict[str, Any] = {}
 
 
+# --------------------------------------------------------------------------------------------
+# Concurrency queue & bounded in-memory session management (OOM protection)
+# --------------------------------------------------------------------------------------------
+_training_active_sessions: list[str] = []
+_training_waiting_sessions: list[tuple[str, asyncio.Event]] = []
+_background_training_tasks: set[asyncio.Task] = set()
+
+MAX_TRACKED_RLHF_SESSIONS = 256
+SESSION_IDLE_TTL_SECONDS = float(os.environ.get("RLHFBLENDER_SESSION_IDLE_TTL_SECONDS", "1800"))
+
+
+def max_concurrent_trainings() -> int:
+    """Maximum number of live-learning training iterations executing simultaneously per pod."""
+    raw = os.environ.get("RLHFBLENDER_MAX_CONCURRENT_TRAININGS")
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    # Default to 1: each training job already parallelizes across rollout worker processes and
+    # PyTorch threads, so FIFO queueing gives lower average latency and strictly flat peak RAM.
+    return 1
+
+
+def max_in_memory_sessions() -> int:
+    """Maximum number of idle DynamicRLHF instances kept warm in RAM before hibernating to disk."""
+    raw = os.environ.get("RLHFBLENDER_MAX_MEMORY_SESSIONS")
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return 4 if pipeline.is_memory_constrained() else 8
+
+
+def _queue_position_for(session_id: str | None) -> int | None:
+    if not session_id:
+        return None
+    for idx, (waiting_sid, _) in enumerate(_training_waiting_sessions, start=1):
+        if waiting_sid == session_id:
+            return idx
+    return None
+
+
+async def _acquire_training_slot(session: dict[str, Any]) -> float:
+    """Acquire a FIFO training slot, setting ``status='queued'`` while waiting."""
+    sid = str(session.get("session_id") or "")
+    limit = max_concurrent_trainings()
+    t_wait_start = time.time()
+    if len(_training_active_sessions) >= limit:
+        waiter = asyncio.Event()
+        _training_waiting_sessions.append((sid, waiter))
+        session["status"] = "queued"
+        session["queued_at"] = t_wait_start
+        try:
+            await waiter.wait()
+        except BaseException:
+            _training_waiting_sessions[:] = [(s, ev) for s, ev in _training_waiting_sessions if s != sid]
+            if sid in _training_active_sessions:
+                _release_training_slot(sid)
+            raise
+    else:
+        _training_active_sessions.append(sid)
+    session.pop("queued_at", None)
+    return time.time() - t_wait_start
+
+
+def _release_training_slot(session_id: str) -> None:
+    """Release a training slot and reserve it immediately for the next FIFO waiter."""
+    if session_id in _training_active_sessions:
+        _training_active_sessions.remove(session_id)
+    limit = max_concurrent_trainings()
+    while _training_waiting_sessions and len(_training_active_sessions) < limit:
+        next_sid, next_event = _training_waiting_sessions.pop(0)
+        _training_active_sessions.append(next_sid)
+        next_event.set()
+
+
+def _unload_drlhf_instance(session: dict[str, Any]) -> bool:
+    """Close training VecEnv and release the in-memory DynamicRLHF object (hibernating on disk)."""
+    drlhf = session.get("drlhf")
+    if drlhf is None:
+        return False
+    try:
+        rl_agent = getattr(drlhf, "rl_agent", None)
+        env = getattr(rl_agent, "env", None) if rl_agent is not None else None
+        if env is not None:
+            env.close()
+    except Exception:
+        pass
+    last_ckpt = session.get("last_checkpoint_step")
+    if last_ckpt is not None:
+        session["hibernated_checkpoint"] = int(last_ckpt)
+    session["drlhf"] = None
+    return True
+
+
+def _evict_idle_rlhf_sessions(exclude_session_id: str | None = None, reserve_one: bool = False) -> int:
+    """
+    Evict idle in-memory ``DynamicRLHF`` objects beyond ``max_in_memory_sessions()`` or older than
+    ``SESSION_IDLE_TTL_SECONDS``. Hibernated sessions keep their metadata and reload transparently
+    from their last saved checkpoint if the participant resumes later.
+    """
+    now = time.time()
+    max_warm = max(0, max_in_memory_sessions() - (1 if reserve_one else 0))
+
+    # Deduplicate aliased session dicts (a session may be indexed under two keys)
+    unique_sessions: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for sess in active_rlhf_sessions.values():
+        if id(sess) not in seen_ids:
+            seen_ids.add(id(sess))
+            unique_sessions.append(sess)
+
+    unloaded = 0
+    idle_warm: list[dict[str, Any]] = []
+    for sess in unique_sessions:
+        if sess.get("drlhf") is None:
+            continue
+        sid = sess.get("session_id")
+        if sid == exclude_session_id or sess.get("status") in RUNNING_STATES or sid in _training_active_sessions:
+            continue
+        last_active = float(sess.get("last_active_at") or sess.get("completed_at") or sess.get("created_at") or now)
+        if SESSION_IDLE_TTL_SECONDS > 0 and (now - last_active) > SESSION_IDLE_TTL_SECONDS:
+            if _unload_drlhf_instance(sess):
+                unloaded += 1
+        else:
+            idle_warm.append(sess)
+
+    # Count total warm sessions (including any currently active / excluded session)
+    warm_count = sum(1 for s in unique_sessions if s.get("drlhf") is not None)
+    if warm_count > max_warm and idle_warm:
+        idle_warm.sort(
+            key=lambda s: float(s.get("last_active_at") or s.get("completed_at") or s.get("created_at") or 0.0)
+        )
+        while warm_count > max_warm and idle_warm:
+            victim = idle_warm.pop(0)
+            if _unload_drlhf_instance(victim):
+                unloaded += 1
+                warm_count -= 1
+
+    # Bound total metadata entries in active_rlhf_sessions & simulation_store
+    if len(active_rlhf_sessions) > MAX_TRACKED_RLHF_SESSIONS:
+        removable_keys = [
+            k
+            for k, v in active_rlhf_sessions.items()
+            if v.get("drlhf") is None and v.get("status") not in RUNNING_STATES and k != exclude_session_id
+        ]
+        for k in removable_keys[: max(0, len(active_rlhf_sessions) - MAX_TRACKED_RLHF_SESSIONS)]:
+            active_rlhf_sessions.pop(k, None)
+
+    if len(simulation_store) > MAX_TRACKED_RLHF_SESSIONS:
+        for k in list(simulation_store.keys())[: len(simulation_store) - MAX_TRACKED_RLHF_SESSIONS]:
+            simulation_store.pop(k, None)
+
+    if unloaded > 0:
+        gc.collect()
+    return unloaded
+
+
 async def _ensure_session_initialized(session: dict[str, Any]) -> None:
-    """Lazily create the DynamicRLHF instance for sessions registered by ``/train_iteration``."""
+    """Lazily create (or wake from disk hibernation) the DynamicRLHF instance for a session."""
     if session.get("drlhf") is not None:
+        session["last_active_at"] = time.time()
         return
-    init = session["pending_init"]
+
+    # Ensure RAM budget has headroom before constructing/loading a DynamicRLHF instance
+    _evict_idle_rlhf_sessions(exclude_session_id=session.get("session_id"), reserve_one=True)
+
     session["status"] = "initializing"
-    session_data = await initialize_dynamic_rlhf_session(
-        session["session_id"],
-        str(init["experiment_id"]),
-        num_iterations=init["num_iterations"],
-        pretrained_policy_path=init.get("pretrained_policy_path"),
-        rl_steps_per_iteration=init.get("rl_steps_per_iteration"),
-        n_feedback_per_iteration=init.get("subsequent_comparisons", DEFAULT_SUBSEQUENT_COMPARISONS),
-        rl_hyperparams=init.get("rl_hyperparams"),
-        vec_env_type=init.get("vec_env_type"),
-    )
+    hibernated_ckpt = session.get("hibernated_checkpoint")
+    options = session.get("options") or parse_live_options({}, {})
+
+    if hibernated_ckpt is not None and "pending_init" not in session:
+        session_data = await initialize_dynamic_rlhf_session(
+            session["session_id"],
+            str(session["experiment_id"]),
+            num_iterations=options["num_iterations"],
+            resume_from_checkpoint=int(hibernated_ckpt),
+            pretrained_policy_path=session.get("pretrained_policy_path"),
+            rl_steps_per_iteration=options["rl_steps_per_iteration"],
+            n_feedback_per_iteration=options["subsequent_comparisons"],
+            rl_hyperparams=options["rl_hyperparams"],
+            vec_env_type=options["vec_env_type"],
+        )
+        session.pop("hibernated_checkpoint", None)
+    else:
+        init = session["pending_init"]
+        session_data = await initialize_dynamic_rlhf_session(
+            session["session_id"],
+            str(init["experiment_id"]),
+            num_iterations=init["num_iterations"],
+            pretrained_policy_path=init.get("pretrained_policy_path"),
+            rl_steps_per_iteration=init.get("rl_steps_per_iteration"),
+            n_feedback_per_iteration=init.get("subsequent_comparisons", DEFAULT_SUBSEQUENT_COMPARISONS),
+            rl_hyperparams=init.get("rl_hyperparams"),
+            vec_env_type=init.get("vec_env_type"),
+        )
+        session.pop("pending_init", None)
+
     # Keep the live bookkeeping (phase, status, options, ...) and add the initialized objects
     for key, value in session_data.items():
         if key not in {"phase", "training_step", "status", "session_id"}:
             session[key] = value
-    session.pop("pending_init", None)
+    session["last_active_at"] = time.time()
 
 
 async def _add_checkpoint_to_experiment(exp_id: int, checkpoint_step: int) -> Experiment:
@@ -832,15 +1052,17 @@ async def _add_checkpoint_to_experiment(exp_id: int, checkpoint_step: int) -> Ex
 
 async def run_training_iteration_background(session_id: str, phase: int) -> None:
     """
-    Background task that performs one live-learning iteration:
+    Background task that performs one live-learning iteration inside the FIFO training queue:
 
-        load feedback -> train reward models -> train RL agent -> collect trajectories (parallel)
-        -> uncertainty (batched) -> [projection + reward/uncertainty grid, only if needed]
+        [queue wait] -> load feedback -> train reward models -> train RL agent
+        -> collect trajectories (parallel) -> uncertainty (batched)
+        -> [projection + reward/uncertainty grid, only if needed]
 
     All blocking work runs in worker threads/processes so the event loop stays responsive.
     Updates the session status as it progresses.
     """
     session = active_rlhf_sessions[session_id]
+    canonical_sid = str(session.get("session_id") or session_id)
     timings: dict[str, float] = {}
     session["timings"] = timings
     session["progress_detail"] = {}
@@ -850,7 +1072,14 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
         session["status"] = name
         return time.time()
 
+    slot_acquired = False
     try:
+        queue_wait = await _acquire_training_slot(session)
+        slot_acquired = True
+        if queue_wait >= 0.05:
+            timings["queue_wait"] = queue_wait
+        t_exec = time.time()
+
         options = session.get("options") or parse_live_options({}, {})
         n_trajectories = options["n_trajectories"]
         n_workers = options["n_workers"] or pipeline.default_num_rollout_workers(n_trajectories)
@@ -874,7 +1103,7 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
             if options["compute_projections"]:
                 pipeline.warmup_projection_worker()
 
-        t = _stage("initializing") if session.get("drlhf") is None else time.time()
+        t = _stage("initializing") if session.get("drlhf") is None else _stage("starting")
         await _ensure_session_initialized(session)
         timings["initialization"] = time.time() - t
 
@@ -937,7 +1166,7 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
 
         t = _stage("collecting_trajectories" if phase > 0 else "collecting_initial_data")
         output_name = pipeline.output_name_for(env_name, exp_id, checkpoint_step)
-        checkpoint_save_path = f"dynamic_rlhf_models/{session_id}_checkpoint_{checkpoint_step}"
+        checkpoint_save_path = f"dynamic_rlhf_models/{canonical_sid}_checkpoint_{checkpoint_step}"
 
         async def _save_checkpoint() -> float:
             t_save = time.time()
@@ -968,14 +1197,18 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
         avg_reward, avg_uncertainty = await asyncio.to_thread(pipeline.write_uncertainties, drlhf, episodes, output_name)
         timings["computing_uncertainty"] = time.time() - t
 
-        pipeline.write_feedback_status(session_id, phase, "candidates_ready", avg_reward, avg_uncertainty, len(episodes))
+        # Release episode obs/action arrays immediately before projection
+        num_episodes = len(episodes)
+        del episodes
+
+        pipeline.write_feedback_status(session_id, phase, "candidates_ready", avg_reward, avg_uncertainty, num_episodes)
         session["last_trajectories_path"] = os.path.join("data", "episodes", output_name)
         session["last_checkpoint_step"] = checkpoint_step
         session["has_initial_data"] = True
         session["results"] = {
             "avg_reward": avg_reward,
             "avg_uncertainty": avg_uncertainty,
-            "num_trajectories": len(episodes),
+            "num_trajectories": num_episodes,
         }
 
         # Step 6: 2D projection + reward/uncertainty grid, only needed by the visual interactive UI
@@ -1007,9 +1240,12 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
         exp = await _add_checkpoint_to_experiment(exp_id, checkpoint_step)
         session["experiment"] = exp.model_dump()
 
-        timings["total"] = time.time() - t_total
+        now_done = time.time()
+        timings["execution"] = now_done - t_exec
+        timings["total"] = now_done - t_total
         session["status"] = "completed"
-        session["completed_at"] = time.time()
+        session["completed_at"] = now_done
+        session["last_active_at"] = now_done
         print(f"Training iteration {phase} completed in {timings['total']:.1f}s. Timings: " f"{ {k: round(v, 1) for k, v in timings.items()} }")
 
     except Exception as e:
@@ -1017,7 +1253,13 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
         session["status"] = "error"
         session["error"] = str(e)
         timings["total"] = time.time() - t_total
+        session["last_active_at"] = time.time()
         print(f"Error in background training iteration: {e!s}\n{traceback.format_exc()}")
+    finally:
+        if slot_acquired:
+            _release_training_slot(canonical_sid)
+        _evict_idle_rlhf_sessions(exclude_session_id=canonical_sid)
+        gc.collect()
 
 
 async def _read_request_body(request: Request) -> dict[str, Any]:
@@ -1189,16 +1431,24 @@ async def train_iteration(request: Request, background_tasks: BackgroundTasks):
         else:
             print(f"Found existing session for {session_id}")
 
+        will_queue = len(_training_active_sessions) >= max_concurrent_trainings()
         session["phase"] = phase
         session["training_step"] = session.get("training_step", 0) + 1
-        session["status"] = "starting" if session.get("drlhf") is not None else "initializing"
+        session["status"] = (
+            "queued"
+            if will_queue
+            else ("starting" if session.get("drlhf") is not None else "initializing")
+        )
+        session["last_active_at"] = time.time()
         session["feedback_session_id"] = params.get("feedback_session_id") or session_id
         session["options"] = options
         session.pop("error", None)
         session.pop("experiment", None)
 
-        # Start the background training task
-        background_tasks.add_task(run_training_iteration_background, session_id=session_id, phase=phase)
+        # Schedule the background training task immediately on the event loop (decoupled from HTTP response flush)
+        bg_task = asyncio.create_task(run_training_iteration_background(session_id=session_id, phase=phase))
+        _background_training_tasks.add(bg_task)
+        bg_task.add_done_callback(_background_training_tasks.discard)
 
         print(f"Started background training task for session {session_id}, phase {phase}")
 
@@ -1251,17 +1501,22 @@ def _live_session_payload(session: dict[str, Any], phase: int) -> dict[str, Any]
     status = session.get("status", "idle")
     if session.get("phase") != phase and status not in RUNNING_STATES:
         status = "idle"
+    queue_pos = _queue_position_for(session.get("session_id")) if status == "queued" else None
+    if status == "error":
+        msg = f"Training failed: {session.get('error', 'Unknown error')}"
+    elif status == "queued":
+        pos_label = f"position {queue_pos}" if queue_pos is not None else "queued"
+        msg = f"Waiting in training queue ({pos_label}) — starting shortly..."
+    else:
+        msg = STATUS_MESSAGES.get(status, f"DynamicRLHF session {status}")
     payload = {
         "status": status,
-        "message": (
-            f"Training failed: {session.get('error', 'Unknown error')}"
-            if status == "error"
-            else STATUS_MESSAGES.get(status, f"DynamicRLHF session {status}")
-        ),
+        "message": msg,
         "progress": _live_progress(session) if status != "idle" else 0.0,
         "phase": session.get("phase"),
         "training_step": session.get("training_step", 0),
         "timings": session.get("timings", {}),
+        "queue_position": queue_pos,
         "simulation": False,
     }
     if status == "completed":

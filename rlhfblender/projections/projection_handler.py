@@ -4,11 +4,20 @@ import os
 import pickle
 
 import numpy as np
-import umap
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE, LocallyLinearEmbedding
 
-from rlhfblender.projections.parametric_umap import ParametricUMAP, load_ParametricUMAP
+
+def _get_umap_class():
+    import umap
+
+    return umap.UMAP
+
+
+def _get_parametric_umap():
+    from rlhfblender.projections.parametric_umap import ParametricUMAP, load_ParametricUMAP
+
+    return ParametricUMAP, load_ParametricUMAP
 
 
 class ProjectionHandler:
@@ -44,7 +53,8 @@ class ProjectionHandler:
                 self.embedding_method.__class__.__name__ == "ParametricUMAP"
                 or self.embedding_method.__class__.__name__ == "ParametricAngleUMAP"
             ):
-                self.embedding_method = load_ParametricUMAP(
+                _, load_parametric_umap = _get_parametric_umap()
+                self.embedding_method = load_parametric_umap(
                     os.path.join("data", "saved_embeddings", "parametric_embedding", self.save_embedding_path)
                 )
 
@@ -53,9 +63,9 @@ class ProjectionHandler:
         embedding_class = None
 
         if embedding_method == "UMAP":
-            embedding_class = umap.UMAP
+            embedding_class = _get_umap_class()
         elif embedding_method == "ParametricUMAP":
-            embedding_class = ParametricUMAP
+            embedding_class, _ = _get_parametric_umap()
         elif embedding_method == "t-SNE":
             embedding_class = TSNE
         elif embedding_method == "LLE":
@@ -377,9 +387,9 @@ class ProjectionHandler:
         """
         param_dict = {}
         if embedding_method == "UMAP":
-            module = umap.UMAP
+            module = _get_umap_class()
         elif embedding_method == "ParametricUMAP":
-            module = ParametricUMAP
+            module, _ = _get_parametric_umap()
         elif embedding_method == "t-SNE":
             module = TSNE
         elif embedding_method == "LLE":

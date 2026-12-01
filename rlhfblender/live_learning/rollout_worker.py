@@ -20,7 +20,9 @@ from typing import Any
 
 import numpy as np
 
-# Per-process caches (live for the lifetime of the worker process)
+# Per-process bounded LRU caches (keep worker RSS flat across many concurrent participants)
+_MAX_ENV_CACHE = 3
+_MAX_POLICY_CACHE = 2
 _ENV_CACHE: dict[tuple, Any] = {}
 _POLICY_CACHE: dict[tuple, Any] = {}
 
@@ -41,31 +43,38 @@ def _env_cache_key(env_name: str, env_kwargs: dict | None, seed: int | None, ren
 
 def _get_env(env_name: str, env_kwargs: dict | None, seed: int | None, render: bool):
     key = _env_cache_key(env_name, env_kwargs, seed, render)
-    env = _ENV_CACHE.get(key)
+    env = _ENV_CACHE.pop(key, None)
     if env is None:
         from multi_type_feedback.utils import TrainingUtils
 
+        while len(_ENV_CACHE) >= _MAX_ENV_CACHE:
+            _, evicted_env = _ENV_CACHE.pop(next(iter(_ENV_CACHE)))
+            try:
+                evicted_env.close()
+            except Exception:
+                pass
         kwargs = dict(env_kwargs or {})
         if render:
             kwargs["render_mode"] = "rgb_array"
         env = TrainingUtils.setup_environment(env_name, seed, env_kwargs=kwargs)
-        _ENV_CACHE[key] = env
+    _ENV_CACHE[key] = env
     return env
 
 
 def _get_policy(algorithm: str, policy_path: str):
     mtime = os.path.getmtime(policy_path) if os.path.exists(policy_path) else 0.0
     key = (algorithm.lower(), policy_path, mtime)
-    policy = _POLICY_CACHE.get(key)
+    policy = _POLICY_CACHE.pop(key, None)
     if policy is None:
         from stable_baselines3 import PPO, SAC
 
+        for stale_key in [k for k in list(_POLICY_CACHE) if k[1] == policy_path]:
+            _POLICY_CACHE.pop(stale_key, None)
+        while len(_POLICY_CACHE) >= _MAX_POLICY_CACHE:
+            _POLICY_CACHE.pop(next(iter(_POLICY_CACHE)), None)
         algo_cls = SAC if algorithm.lower() == "sac" else PPO
         policy = algo_cls.load(policy_path, device="cpu")
-        # Drop stale versions of policies (keeps memory bounded across phases)
-        for stale_key in [k for k in _POLICY_CACHE if k[1] == policy_path]:
-            _POLICY_CACHE.pop(stale_key, None)
-        _POLICY_CACHE[key] = policy
+    _POLICY_CACHE[key] = policy
     return policy
 
 
@@ -224,7 +233,14 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
                 obs, _ = env.reset()
 
         obs_list, act_list, rew_list, done_list, state_list, render_list = [], [], [], [], [], []
-        render_img = env.render() if render else None
+        ep_render = render
+        render_img = None
+        if ep_render:
+            try:
+                render_img = env.render()
+            except Exception as exc:
+                print(f"[live-learning worker] offscreen render unavailable ({exc}); continuing headless")
+                ep_render = False
 
         for _ in range(segment_length):
             if policy is None:
@@ -248,7 +264,7 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
             rew_list.append(float(reward))
             done_list.append(done)
             state_list.append(save_state)
-            if render:
+            if ep_render and render_img is not None:
                 frame = np.rot90(render_img, k=2) if rotate_renders else render_img
                 render_list.append(np.ascontiguousarray(frame))
                 render_img = env.render()
@@ -296,7 +312,7 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
                     payload,
                     os.path.join(dirs["text_trajectories"], f"episode_{episode_idx}.json"),
                 )
-        elif render:
+        elif ep_render and render_list:
             renders = np.asarray(render_list)
             _encode_video(renders, os.path.join(dirs["renders"], str(episode_idx)))
             _write_thumbnail(renders, os.path.join(dirs["thumbnails"], f"{episode_idx}.jpg"))

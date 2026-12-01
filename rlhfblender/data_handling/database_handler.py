@@ -1,4 +1,6 @@
-from typing import TypeVar
+import asyncio
+import sqlite3
+from typing import Any, TypeVar
 
 from databases import Database
 from pydantic import BaseModel
@@ -11,6 +13,70 @@ from pydantic import BaseModel
 """
 
 T = TypeVar("T", bound=BaseModel)
+
+_LOOP_LOCKS: dict[int, asyncio.Lock] = {}
+_WAL_INITIALIZED_DBS: set[int] = set()
+
+
+def _get_db_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    lock = _LOOP_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_LOCKS[key] = lock
+    return lock
+
+
+async def _ensure_connected(cursor: Database) -> None:
+    if not cursor.is_connected:
+        await cursor.connect()
+    db_id = id(cursor)
+    if db_id not in _WAL_INITIALIZED_DBS:
+        _WAL_INITIALIZED_DBS.add(db_id)
+        if str(cursor.url).startswith("sqlite"):
+            try:
+                await cursor.execute("PRAGMA journal_mode=WAL")
+                await cursor.execute("PRAGMA busy_timeout=15000")
+            except Exception:
+                pass
+
+
+async def _execute_write(cursor: Database, query: str) -> Any:
+    lock = _get_db_lock()
+    async with lock:
+        await _ensure_connected(cursor)
+        for attempt in range(5):
+            try:
+                return await cursor.execute(query)
+            except sqlite3.OperationalError as exc:
+                if attempt == 4 or ("locked" not in str(exc).lower() and "readonly" not in str(exc).lower()):
+                    raise
+                await asyncio.sleep(0.05 * (attempt + 1))
+
+
+async def _fetch_all(cursor: Database, query: str) -> list[Any]:
+    await _ensure_connected(cursor)
+    for attempt in range(4):
+        try:
+            return await cursor.fetch_all(query)
+        except sqlite3.OperationalError:
+            if attempt == 3:
+                raise
+            await asyncio.sleep(0.04 * (attempt + 1))
+    return []
+
+
+async def _fetch_one(cursor: Database, query: str) -> Any:
+    await _ensure_connected(cursor)
+    for attempt in range(4):
+        try:
+            return await cursor.fetch_one(query)
+        except sqlite3.OperationalError:
+            if attempt == 3:
+                raise
+            await asyncio.sleep(0.04 * (attempt + 1))
+    return None
 
 
 def dict_factory(crs, row) -> dict:
@@ -40,7 +106,7 @@ async def create_table_from_model(cursor: Database, model: type[T], table_name: 
             else:
                 query += field + " TEXT,"
     query = query[:-1] + ")"
-    return await cursor.execute(query)
+    return await _execute_write(cursor, query)
 
 
 async def get_columns_names(cursor: Database, model: type[T], table_name: str | None = None) -> list[str]:
@@ -53,7 +119,7 @@ async def get_columns_names(cursor: Database, model: type[T], table_name: str | 
     """
     table_name = model.__name__ if table_name is None else table_name
     query = "PRAGMA table_info(" + table_name + ")"
-    rows = await cursor.fetch_all(query)
+    rows = await _fetch_all(cursor, query)
     return [row[1] for row in rows]
 
 
@@ -67,7 +133,7 @@ async def get_all(cursor: Database, model: type[T], table_name: str | None = Non
     """
     table_name = model.__name__ if table_name is None else table_name
     query = "SELECT * FROM " + table_name
-    rows = await cursor.fetch_all(query)
+    rows = await _fetch_all(cursor, query)
     return [model(**{**row}) for row in rows]
 
 
@@ -86,7 +152,7 @@ async def get_single_entry(
     column = "id" if key_column is None else key_column
     formatted_key = str(key) if isinstance(key, int) else '"' + str(key) + '"'
     query = "SELECT * FROM " + table_name + " WHERE " + column + " = " + formatted_key
-    row = await cursor.fetch_one(query)
+    row = await _fetch_one(cursor, query)
     return model(**{**row})
 
 
@@ -106,7 +172,7 @@ async def check_if_exists(
     column = "id" if key_column is None else key_column
     formatted_key = str(key) if isinstance(key, int) else '"' + str(key) + '"'
     query = "SELECT * FROM " + table_name + " WHERE " + column + " = " + formatted_key
-    row = await cursor.fetch_one(query)
+    row = await _fetch_one(cursor, query)
     return row is not None
 
 
@@ -148,7 +214,7 @@ async def add_entry(
             query += '"' + str(data_field) + '",'
 
     query = query[:-1] + ")"
-    await cursor.execute(query)
+    await _execute_write(cursor, query)
 
 
 async def update_entry(
@@ -187,7 +253,7 @@ async def update_entry(
             query += field + "=" + '"' + str(data_field) + '",'
     formatted_key = str(key) if isinstance(key, int) else '"' + str(key) + '"'
     query = query[:-1] + " WHERE " + key_column + " = " + formatted_key
-    await cursor.execute(query)
+    await _execute_write(cursor, query)
 
 
 async def delete_entry(
@@ -208,4 +274,4 @@ async def delete_entry(
     table_name = model.__name__ if table_name is None else table_name
     formatted_key = str(key) if isinstance(key, int) else '"' + str(key) + '"'
     query = "DELETE FROM " + table_name + " WHERE " + key_column + " = " + formatted_key
-    await cursor.execute(query)
+    await _execute_write(cursor, query)

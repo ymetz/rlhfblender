@@ -111,6 +111,10 @@ def is_memory_constrained(threshold_gb: float = 6.0) -> bool:
     return mem_gb is not None and mem_gb <= threshold_gb
 
 
+def _use_shared_projection_pool() -> bool:
+    return os.environ.get("RLHFBLENDER_DEDICATED_PROJECTION_WORKER", "0").strip().lower() not in {"1", "true", "yes"}
+
+
 def default_num_rollout_workers(n_trajectories: int) -> int:
     env_value = os.environ.get("RLHFBLENDER_LIVE_WORKERS")
     if env_value:
@@ -120,15 +124,29 @@ def default_num_rollout_workers(n_trajectories: int) -> int:
             pass
     cpu_count = effective_cpu_count()
     mem_gb = effective_memory_limit_gb()
-    if mem_gb is not None and mem_gb <= 3.0:
+    if mem_gb is not None and mem_gb <= 4.5:
+        # In a 4 GiB container, 1 persistent worker + main server keeps total RSS ~1.7 GiB.
         max_by_mem = 1
-    elif mem_gb is not None and mem_gb <= 6.0:
-        # In a 4 GiB container, each spawned worker process uses ~350 MB RSS; cap at 2 workers.
+    elif mem_gb is not None and mem_gb <= 6.5:
         max_by_mem = 2
     else:
         max_by_mem = 8
     # Leave some cores for RL training / the web server.
     return max(1, min(n_trajectories, max(1, cpu_count - 1 if cpu_count <= 4 else cpu_count - 2), max_by_mem))
+
+
+MAX_WORKER_TASKS_PER_CHILD = int(os.environ.get("RLHFBLENDER_WORKER_MAX_TASKS", "24"))
+
+
+def _make_process_pool(max_workers: int) -> ProcessPoolExecutor:
+    try:
+        return ProcessPoolExecutor(
+            max_workers=max_workers,
+            mp_context=_mp_context(),
+            max_tasks_per_child=MAX_WORKER_TASKS_PER_CHILD if MAX_WORKER_TASKS_PER_CHILD > 0 else None,
+        )
+    except TypeError:  # Python < 3.11 fallback
+        return ProcessPoolExecutor(max_workers=max_workers, mp_context=_mp_context())
 
 
 def get_rollout_executor(n_workers: int) -> ProcessPoolExecutor:
@@ -139,7 +157,7 @@ def get_rollout_executor(n_workers: int) -> ProcessPoolExecutor:
         if _rollout_executor is not None:
             _rollout_executor.shutdown(wait=False, cancel_futures=True)
             _rollout_warm_keys.clear()
-        _rollout_executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=_mp_context())
+        _rollout_executor = _make_process_pool(n_workers)
         _rollout_executor_workers = n_workers
         return _rollout_executor
 
@@ -158,7 +176,7 @@ def get_projection_executor() -> ProcessPoolExecutor:
     global _projection_executor
     with _executor_lock:
         if _projection_executor is None:
-            _projection_executor = ProcessPoolExecutor(max_workers=1, mp_context=_mp_context())
+            _projection_executor = _make_process_pool(1)
         return _projection_executor
 
 
@@ -196,8 +214,9 @@ def warmup_projection_worker() -> Future | None:
     global _projection_warm
     if _projection_warm:
         return None
-    if is_memory_constrained():
-        # Reuse the rollout worker pool in memory-constrained containers to avoid an extra ~400 MB process.
+    if _use_shared_projection_pool():
+        # Reuse the rollout worker pool instead of spawning an extra ~700 MB dedicated process;
+        # trajectory collection and projection never overlap within an iteration.
         _projection_warm = True
         return None
     try:
@@ -511,7 +530,7 @@ def write_uncertainties(drlhf, episodes: list[dict[str, Any]], output_name: str,
 async def run_projection_job_async(job: dict[str, Any], timeout: float = 600.0) -> dict[str, Any]:
     """Run the projection + prediction job in a worker process (non-blocking)."""
     loop = asyncio.get_running_loop()
-    use_rollout_pool = is_memory_constrained() or _rollout_executor is not None
+    use_rollout_pool = _use_shared_projection_pool() or _rollout_executor is not None
     executor = get_rollout_executor(1) if use_rollout_pool else get_projection_executor()
     try:
         future = loop.run_in_executor(executor, projection_job.run_projection_job, job)

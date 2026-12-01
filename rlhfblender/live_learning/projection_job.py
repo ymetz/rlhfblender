@@ -187,6 +187,10 @@ def run_projection_job(job: dict[str, Any]) -> dict[str, Any]:
 
         traceback.print_exc()
         result["error"] = f"prediction failed: {exc}"
+    finally:
+        import gc
+
+        gc.collect()
     timings["prediction"] = time.time() - t1
     return result
 

@@ -563,41 +563,56 @@ def get_custom_thumbnail_creator(env_id: str):
     return None
 
 
-async def add_to_project(project: str = "RLHF-Blender", env: str | None = None, exp: str | None = None):
-    """Add an environment or experiment to a project."""
-    # Check if project exists
-    if not await db_handler.check_if_exists(database, Project, key=project, key_column="project_name"):
-        # Register new project
-        await db_handler.add_entry(
-            database,
-            Project,
-            Project(project_name=project, created_timestamp=int(time.time())).model_dump(),
-        )
-        existing_envs = []
-        existing_exps = []
-    else:
-        # Get the project and existing envs and exps
-        project_obj: Project = await db_handler.get_single_entry(database, Project, key=project, key_column="project_name")
-        existing_envs = project_obj.project_environments
-        existing_exps = project_obj.project_experiments
+import asyncio
 
-    # Now add env or exp to project
-    if env is not None and env not in existing_envs:
-        await db_handler.update_entry(
-            database,
-            Project,
-            key=project,
-            key_column="project_name",
-            data={"project_environments": [*existing_envs, env]},
-        )
-    if exp is not None and exp not in existing_exps:
-        await db_handler.update_entry(
-            database,
-            Project,
-            key=project,
-            key_column="project_name",
-            data={"project_experiments": [*existing_exps, exp]},
-        )
+_REGISTRATION_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _get_registration_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _REGISTRATION_LOCKS.get(id(loop))
+    if lock is None:
+        lock = asyncio.Lock()
+        _REGISTRATION_LOCKS[id(loop)] = lock
+    return lock
+
+
+async def add_to_project(project: str = "RLHF-Blender", env: str | None = None, exp: str | None = None):
+    """Add an environment or experiment to a project atomically under concurrent sessions."""
+    async with _get_registration_lock():
+        # Check if project exists
+        if not await db_handler.check_if_exists(database, Project, key=project, key_column="project_name"):
+            # Register new project
+            await db_handler.add_entry(
+                database,
+                Project,
+                Project(project_name=project, created_timestamp=int(time.time())).model_dump(),
+            )
+            existing_envs = []
+            existing_exps = []
+        else:
+            # Get the project and existing envs and exps
+            project_obj: Project = await db_handler.get_single_entry(database, Project, key=project, key_column="project_name")
+            existing_envs = project_obj.project_environments
+            existing_exps = project_obj.project_experiments
+
+        # Now add env or exp to project
+        if env is not None and env not in existing_envs:
+            await db_handler.update_entry(
+                database,
+                Project,
+                key=project,
+                key_column="project_name",
+                data={"project_environments": [*existing_envs, env]},
+            )
+        if exp is not None and exp not in existing_exps:
+            await db_handler.update_entry(
+                database,
+                Project,
+                key=project,
+                key_column="project_name",
+                data={"project_experiments": [*existing_exps, exp]},
+            )
 
 
 async def register_env(
