@@ -29,11 +29,17 @@ from rlhfblender.data_collection.webrtc_demo_session import GymEnvironmentTrack
 from rlhfblender.data_handling import database_handler as db_handler
 from rlhfblender.data_models.global_models import Environment, Experiment
 from rlhfblender.projections.generate_projections import process_env_name
+from rlhfblender.projections.inverse_projection_handler import InverseProjectionHandler
 from rlhfblender.projections.inverse_state_projection_handler import InverseStateProjectionHandler
 from rlhfblender.projections.joint_projection_metadata import select_joint_projection_metadata
 from rlhfblender.projections.projection_handler import ProjectionHandler
+from rlhfblender.utils import convert_to_serializable
 from rlhfblender.utils.benchmark_paths import (
+    build_projection_hash,
     get_benchmark_dir,
+    legacy_projection_hash,
+    list_available_start_ids,
+    load_start_states_metadata,
     normalize_start_id,
     resolve_artifact_path,
     resolve_projection_cache_path,
@@ -361,22 +367,8 @@ def _load_reference_projection_dataset(
         start_id,
         suffix=".npz",
     )
-    if not projection_cache_path.exists():
-        return None
-
     episode_dir = _find_episode_directory(environment_id, experiment_id, checkpoint_step, start_id=start_id)
     if episode_dir is None:
-        return None
-
-    try:
-        with np.load(projection_cache_path, allow_pickle=True) as cached_projection:
-            if "projection_array" not in cached_projection:
-                return None
-            ref_coords = np.asarray(cached_projection["projection_array"], dtype=np.float32)
-    except Exception:
-        return None
-
-    if ref_coords.ndim != 2 or ref_coords.shape[1] < 2 or ref_coords.shape[0] == 0:
         return None
 
     def _episode_sort_key(path: Path) -> int:
@@ -405,6 +397,28 @@ def _load_reference_projection_dataset(
         return None
 
     ref_obs = np.concatenate(obs_chunks, axis=0).astype(np.float32, copy=False)
+
+    ref_coords: np.ndarray | None = None
+    if projection_cache_path.exists():
+        try:
+            with np.load(projection_cache_path, allow_pickle=True) as cached_projection:
+                if "projection_array" in cached_projection:
+                    ref_coords = np.asarray(cached_projection["projection_array"], dtype=np.float32)
+        except Exception:
+            ref_coords = None
+
+    if ref_coords is None:
+        from rlhfblender.projections.generate_projections import (
+            is_spatial_env_map,
+            project_observations_to_env_map,
+        )
+
+        if is_spatial_env_map(environment_id, projection_method):
+            ref_coords, _ = project_observations_to_env_map(ref_obs, environment_id)
+
+    if ref_coords is None or ref_coords.ndim != 2 or ref_coords.shape[1] < 2 or ref_coords.shape[0] == 0:
+        return None
+
     n = min(ref_obs.shape[0], ref_coords.shape[0])
     if n <= 1:
         return None
@@ -560,6 +574,7 @@ def _prepare_demo_artifacts(
     elif obs_array.ndim == 1:
         obs_array = obs_array.reshape(-1, 1)
 
+    raw_obs_unnormalized = obs_array.copy() if obs_array.ndim == 2 and obs_array.shape[0] > 0 else None
     obs_array, normalization_message = _normalize_demo_obs_with_vecnormalize(track, obs_array)
 
     # Prepare renders and encode video if available
@@ -578,18 +593,30 @@ def _prepare_demo_artifacts(
             encode_video(render_frames, str(video_base))
         video_path = candidate_path
 
+    from rlhfblender.projections.generate_projections import (
+        ENV_MAP_METHOD,
+        has_spatial_env_map,
+        is_spatial_env_map,
+        project_observations_to_env_map,
+    )
+
+    default_demo_method = ENV_MAP_METHOD if has_spatial_env_map(track.environment_id) else "PCA"
     projection_method = (
-        projection_method_override or track.projection_method or metadata_dict.get("projection_method") or "PCA"
+        projection_method_override or track.projection_method or metadata_dict.get("projection_method") or default_demo_method
     )
     projection_props = projection_props_override or track.projection_props
+    use_env_map = is_spatial_env_map(track.environment_id, projection_method)
 
-    meta_path, _, projection_method, _, metadata_warnings = _find_joint_projection_metadata(
-        track.environment_id,
-        track.experiment_id,
-        projection_method,
-        checkpoint_step=track.current_checkpoint,
-        fallback_to_pca=False,
-    )
+    meta_path = None
+    metadata_warnings: list[str] = []
+    if not use_env_map:
+        meta_path, _, projection_method, _, metadata_warnings = _find_joint_projection_metadata(
+            track.environment_id,
+            track.experiment_id,
+            projection_method,
+            checkpoint_step=track.current_checkpoint,
+            fallback_to_pca=False,
+        )
     projection_warnings: list[str] = list(metadata_warnings)
     if normalization_message:
         projection_warnings.append(normalization_message)
@@ -602,7 +629,9 @@ def _prepare_demo_artifacts(
                 projection_props = joint_metadata.get("projection_props")
 
     projection_array = np.zeros((0, 2), dtype=np.float32)
-    if meta_path is not None:
+    if use_env_map and raw_obs_unnormalized is not None:
+        projection_array, _ = project_observations_to_env_map(raw_obs_unnormalized, track.environment_id)
+    elif meta_path is not None:
         handler = ProjectionHandler(
             projection_method=projection_method,
             projection_props=projection_props,
@@ -1259,30 +1288,85 @@ async def browser_demo_initial_state(request: Request):
         ):
             raise HTTPException(status_code=400, detail="coordinate must contain numeric x and y values")
 
-        _, state_handler, _, _, _ = _find_joint_projection_metadata(
-            environment_id,
-            experiment_id,
-            params.get("projection_method") or "PCA",
-            checkpoint_step=checkpoint,
-        )
-        if state_handler is not None:
-            try:
-                state_payload = state_handler.predict(
-                    np.asarray([coordinate_values], dtype=np.float32),
-                )[0]
-            except Exception:
-                state_payload = None
-        if state_payload is None:
-            state_payload, fallback_obs = _resolve_nearest_projected_state(
-                environment_id,
-                experiment_id,
-                checkpoint,
-                [float(coordinate_values[0]), float(coordinate_values[1])],
-                projection_method=params.get("projection_method") or "PCA",
-                start_id=start_id,
-            )
-        if state_payload is None and not is_lunar:
-            raise HTTPException(status_code=404, detail="No inverse state projection model found")
+        from rlhfblender.projections.generate_projections import ENV_MAP_METHOD, is_spatial_env_map
+
+        req_proj_method = str(params.get("projection_method") or (ENV_MAP_METHOD if is_lunar else "PCA"))
+        if is_lunar and is_spatial_env_map(environment_id, req_proj_method):
+            cx, cy = float(coordinate_values[0]), float(coordinate_values[1])
+            fallback_obs = np.array([cx, cy, 0.0, -0.06, 0.0, 0.0, 0.0, 0.0], dtype=float)
+            state_payload = None
+            base_lunar_terrain: dict[str, Any] | None = None
+            # Inherit terrain geometry from the active starting state metadata or first episode state
+            if experiment_id is not None:
+                try:
+                    from rlhfblender.utils.benchmark_paths import load_start_states_metadata
+
+                    starts_meta = load_start_states_metadata(
+                        environment_id,
+                        experiment_id,
+                        checkpoint_step=checkpoint,
+                    )
+                    matched = next((s for s in starts_meta if int(s.get("start_id", -1)) == start_id), None)
+                    if matched is None and starts_meta:
+                        matched = starts_meta[0]
+                    if isinstance(matched, dict) and matched.get("sky_polys"):
+                        base_lunar_terrain = matched
+                except Exception:
+                    base_lunar_terrain = None
+
+                if base_lunar_terrain is None and checkpoint is not None:
+                    ref_state_path = resolve_artifact_path(
+                        category="env_states",
+                        env_name=environment_id,
+                        benchmark_id=experiment_id,
+                        checkpoint_step=checkpoint,
+                        episode_num=0,
+                        start_id=start_id,
+                    )
+                    if ref_state_path.is_file():
+                        try:
+                            ref_raw = np.load(ref_state_path, allow_pickle=True)[0]
+                            if hasattr(ref_raw, "item") and not isinstance(ref_raw, dict):
+                                ref_raw = ref_raw.item()
+                            ref_st = (
+                                ref_raw.get("state")
+                                if isinstance(ref_raw, dict) and isinstance(ref_raw.get("state"), dict)
+                                else ref_raw
+                            )
+                            if isinstance(ref_st, dict) and ref_st.get("sky_polys"):
+                                base_lunar_terrain = ref_st
+                        except Exception:
+                            base_lunar_terrain = None
+
+            if base_lunar_terrain is not None:
+                state_payload = _lunar_state_from_observation(fallback_obs, base_state=base_lunar_terrain)
+        else:
+            state_handler = None
+            if not is_spatial_env_map(environment_id, req_proj_method):
+                _, state_handler, _, _, _ = _find_joint_projection_metadata(
+                    environment_id,
+                    experiment_id,
+                    req_proj_method,
+                    checkpoint_step=checkpoint,
+                )
+            if state_handler is not None:
+                try:
+                    state_payload = state_handler.predict(
+                        np.asarray([coordinate_values], dtype=np.float32),
+                    )[0]
+                except Exception:
+                    state_payload = None
+            if state_payload is None:
+                state_payload, fallback_obs = _resolve_nearest_projected_state(
+                    environment_id,
+                    experiment_id,
+                    checkpoint,
+                    [float(coordinate_values[0]), float(coordinate_values[1])],
+                    projection_method=req_proj_method,
+                    start_id=start_id,
+                )
+            if state_payload is None:
+                raise HTTPException(status_code=404, detail="No inverse state projection model found")
     else:
         benchmark_id = _coerce_optional_int(params.get("benchmark_id"))
         if benchmark_id is None:
@@ -2241,6 +2325,879 @@ async def coordinate_to_render(request: Request):
         raise HTTPException(status_code=500, detail=f"Internal server error: {e!s}")
 
 
+def _build_painted_trajectory_output_dir(environment_id: str, experiment_id: int | None, checkpoint: int | None) -> Path:
+    env_component = _sanitize_component(environment_id)
+    exp_component = f"exp-{experiment_id}" if experiment_id is not None else "exp-unknown"
+    checkpoint_component = f"checkpoint-{checkpoint}" if checkpoint is not None else "checkpoint-unset"
+    output_dir = Path("data") / "saved_projections" / "painted_trajectories" / env_component / exp_component / checkpoint_component
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir
+
+
+def _build_painted_demo_output_dir(environment_id: str, experiment_id: int | None, checkpoint: int | None) -> Path:
+    env_component = _sanitize_component(environment_id)
+    exp_component = f"exp-{experiment_id}" if experiment_id is not None else "exp-unknown"
+    checkpoint_component = f"checkpoint-{checkpoint}" if checkpoint is not None else "checkpoint-unset"
+    output_dir = Path("data") / "generated_demos" / "painted_trajectories" / env_component / exp_component / checkpoint_component
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir
+
+
+def _frame_to_base64(render_frame: np.ndarray) -> str:
+    if render_frame.dtype != np.uint8:
+        render_frame = np.clip(render_frame * 255.0, 0, 255).astype(np.uint8)
+    image = Image.fromarray(render_frame)
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def _resample_painted_coordinates(raw_coords: np.ndarray, target_steps: int | None = None) -> np.ndarray:
+    """Resample freehand 2D coordinates evenly along arc-length while preserving exact start and end points."""
+    pts = np.asarray(raw_coords, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2:
+        raise ValueError("coordinates must have shape (N, 2)")
+    finite_mask = np.all(np.isfinite(pts), axis=1)
+    pts = pts[finite_mask]
+    if len(pts) < 2:
+        raise ValueError("At least two finite [x, y] coordinates are required")
+
+    dedup: list[np.ndarray] = [pts[0]]
+    for pt in pts[1:]:
+        if float(np.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1])) > 1e-7:
+            dedup.append(pt)
+    if len(dedup) < 2:
+        dedup.append(pts[-1].copy())
+    clean = np.vstack(dedup)
+
+    seg_lens = np.hypot(np.diff(clean[:, 0]), np.diff(clean[:, 1]))
+    cum_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_len = float(cum_s[-1])
+    if total_len <= 1e-8:
+        return clean[:2].astype(np.float32)
+
+    if target_steps is not None:
+        n_steps = int(np.clip(int(target_steps), 4, 128))
+    else:
+        n_steps = int(np.clip(max(len(clean), 32), 28, 50))
+
+    sample_s = np.linspace(0.0, total_len, n_steps, dtype=np.float64)
+    xs = np.interp(sample_s, cum_s, clean[:, 0])
+    ys = np.interp(sample_s, cum_s, clean[:, 1])
+    resampled = np.stack([xs, ys], axis=1).astype(np.float32)
+    resampled[0] = clean[0].astype(np.float32)
+    resampled[-1] = clean[-1].astype(np.float32)
+    return resampled
+
+
+def _load_rollout_transitions_for_painting(
+    environment_id: str,
+    experiment_id: int,
+    checkpoint_step: int | None,
+    projection_method: str,
+    start_id: int = 0,
+    exp: Experiment | None = None,
+) -> dict[str, Any] | None:
+    """Load reference `(coords_2d, obs, actions, dones)` for inverse projection & action inference."""
+    from rlhfblender.projections.generate_projections import (
+        is_spatial_env_map,
+        project_observations_to_env_map,
+    )
+
+    candidate_ckpts: list[int] = []
+    if checkpoint_step is not None:
+        candidate_ckpts.append(int(checkpoint_step))
+    if exp is not None and getattr(exp, "checkpoint_list", None):
+        for raw_c in reversed(list(exp.checkpoint_list or [])):
+            parsed_c = _coerce_optional_int(raw_c)
+            if parsed_c is not None and parsed_c not in candidate_ckpts:
+                candidate_ckpts.append(parsed_c)
+    for fallback_c in (0, 1, 2, 3, 4, 5):
+        if fallback_c not in candidate_ckpts:
+            candidate_ckpts.append(fallback_c)
+
+    use_env_map = is_spatial_env_map(environment_id, projection_method)
+    exp_path = (getattr(exp, "path", None) or getattr(exp, "exp_path", None)) if exp is not None else None
+
+    for ckpt in candidate_ckpts:
+        sids = [start_id]
+        if use_env_map:
+            avail_sids = list_available_start_ids(environment_id, experiment_id, ckpt)
+            for s_cand in avail_sids:
+                if s_cand not in sids:
+                    sids.append(s_cand)
+
+        obs_list: list[np.ndarray] = []
+        act_list: list[np.ndarray] = []
+        done_list: list[np.ndarray] = []
+        coord_list: list[np.ndarray] = []
+
+        for sid_curr in sids:
+            ep_dir = _find_episode_directory(environment_id, experiment_id, ckpt, start_id=sid_curr)
+            if ep_dir is None:
+                continue
+
+            def _sort_ep(p: Path) -> int:
+                try:
+                    return int(p.stem.split("_")[-1])
+                except Exception:
+                    return 10**9
+
+            ep_files = sorted(ep_dir.glob("benchmark_*.npz"), key=_sort_ep)
+            if not ep_files:
+                continue
+
+            sid_obs_chunks: list[np.ndarray] = []
+            sid_act_chunks: list[np.ndarray] = []
+            sid_done_chunks: list[np.ndarray] = []
+            for ep_f in ep_files:
+                try:
+                    with np.load(ep_f, allow_pickle=True) as npz_d:
+                        if "obs" not in npz_d:
+                            continue
+                        ep_obs = _normalize_obs_for_projection(npz_d["obs"])
+                        n_ep = int(ep_obs.shape[0])
+                        if n_ep == 0:
+                            continue
+                        sid_obs_chunks.append(ep_obs)
+                        if "actions" in npz_d and len(npz_d["actions"]) >= n_ep:
+                            sid_act_chunks.append(np.asarray(npz_d["actions"][:n_ep]))
+                        else:
+                            sid_act_chunks.append(np.zeros((n_ep, 1), dtype=np.float32))
+                        if "dones" in npz_d and len(npz_d["dones"]) >= n_ep:
+                            d_arr = np.asarray(npz_d["dones"][:n_ep], dtype=bool).copy()
+                        else:
+                            d_arr = np.zeros(n_ep, dtype=bool)
+                        d_arr[-1] = True
+                        sid_done_chunks.append(d_arr)
+                except Exception:
+                    continue
+
+            if not sid_obs_chunks:
+                continue
+            sid_obs = np.concatenate(sid_obs_chunks, axis=0).astype(np.float32, copy=False)
+            sid_act = np.concatenate(sid_act_chunks, axis=0)
+            sid_done = np.concatenate(sid_done_chunks, axis=0)
+
+            sid_coords: np.ndarray | None = None
+            if use_env_map:
+                sid_coords, _ = project_observations_to_env_map(sid_obs, environment_id, exp_path=exp_path)
+            else:
+                proj_npz = resolve_projection_cache_path(
+                    Path("data") / "saved_projections",
+                    environment_id,
+                    experiment_id,
+                    ckpt,
+                    projection_method,
+                    sid_curr,
+                    suffix=".npz",
+                )
+                if proj_npz.exists():
+                    try:
+                        with np.load(proj_npz, allow_pickle=True) as cached_p:
+                            if "projection_array" in cached_p:
+                                sid_coords = np.asarray(cached_p["projection_array"], dtype=np.float32)
+                    except Exception:
+                        sid_coords = None
+                if sid_coords is None:
+                    env_clean = process_env_name(environment_id)
+                    p_hash = build_projection_hash(env_clean, experiment_id, ckpt, projection_method, sid_curr)
+                    json_cand = Path("data") / "saved_projections" / f"{p_hash}.json"
+                    if json_cand.is_file():
+                        try:
+                            pdata = json.loads(json_cand.read_text(encoding="utf-8"))
+                            if isinstance(pdata.get("projection"), list) and pdata["projection"]:
+                                sid_coords = np.asarray(pdata["projection"], dtype=np.float32)
+                        except Exception:
+                            sid_coords = None
+
+            if sid_coords is None or sid_coords.ndim != 2 or sid_coords.shape[1] < 2 or sid_coords.shape[0] == 0:
+                continue
+
+            n_align = min(sid_obs.shape[0], sid_coords.shape[0], sid_act.shape[0], sid_done.shape[0])
+            if n_align <= 1:
+                continue
+            obs_list.append(sid_obs[:n_align])
+            act_list.append(sid_act[:n_align])
+            done_val = sid_done[:n_align].copy()
+            done_val[-1] = True
+            done_list.append(done_val)
+            coord_list.append(sid_coords[:n_align, :2].astype(np.float32))
+
+        if obs_list and coord_list:
+            return {
+                "checkpoint": ckpt,
+                "obs": np.concatenate(obs_list, axis=0),
+                "actions": np.concatenate(act_list, axis=0),
+                "dones": np.concatenate(done_list, axis=0),
+                "coords": np.concatenate(coord_list, axis=0),
+            }
+
+    return None
+
+
+def _reconstruct_env_map_painted_observations(
+    coordinates: np.ndarray,
+    environment_id: str,
+    ref_bundle: dict[str, Any] | None,
+    db_env: Environment,
+    exp: Experiment | None,
+) -> np.ndarray:
+    """Reconstruct exact physical-map observations along a painted 2D path in `EnvMap` mode."""
+    from scipy import spatial as sp_spatial
+
+    from rlhfblender.projections.generate_projections import (
+        dash_topdown_xy_to_frenet,
+        get_spatial_env_spec,
+        project_observations_to_env_map,
+    )
+
+    spec = get_spatial_env_spec(environment_id) or {"kind": "lunarlander", "x_range": (-1.0, 1.0), "y_range": (-0.59, 1.41)}
+    kind = spec["kind"]
+    n_steps = int(coordinates.shape[0])
+
+    obs_shape = (db_env.observation_space_info or {}).get("shape") if db_env is not None else None
+    default_obs_dim = int(np.prod(obs_shape)) if isinstance(obs_shape, (list, tuple)) and len(obs_shape) > 0 else 8
+    ref_obs = ref_bundle["obs"] if ref_bundle is not None else None
+    ref_coords = ref_bundle["coords"] if ref_bundle is not None else None
+    obs_dim = int(ref_obs.shape[1]) if ref_obs is not None and ref_obs.ndim == 2 else default_obs_dim
+
+    recon = np.zeros((n_steps, obs_dim), dtype=np.float32)
+    base_x = tuple(float(v) for v in spec["x_range"])
+    base_y = tuple(float(v) for v in spec["y_range"])
+
+    if ref_obs is not None and ref_coords is not None and len(ref_obs) > 0:
+        span_x = max(base_x[1] - base_x[0], 1e-3)
+        span_y = max(base_y[1] - base_y[0], 1e-3)
+        scale_vec = np.array([[1.0 / span_x, 1.0 / span_y]], dtype=np.float32)
+        tree = sp_spatial.KDTree(np.asarray(ref_coords[:, :2], dtype=np.float32) * scale_vec)
+        k = min(8, len(ref_obs))
+        dists, idxs = tree.query(coordinates * scale_vec, k=k)
+        if k == 1:
+            dists = dists[:, None]
+            idxs = idxs[:, None]
+        weights = 1.0 / (np.asarray(dists, dtype=np.float32) ** 2 + 1e-3)
+        weights /= np.sum(weights, axis=1, keepdims=True)
+        recon[:, :] = np.sum(ref_obs[idxs, :] * weights[:, :, None], axis=1).astype(np.float32)
+
+    exp_path = (getattr(exp, "path", None) or getattr(exp, "exp_path", None)) if exp is not None else None
+    tmeta: dict[str, Any] = {}
+    if ref_obs is not None and len(ref_obs) > 0:
+        _, tmeta = project_observations_to_env_map(ref_obs, environment_id, exp_path=exp_path)
+
+    # Smooth path tangent per painted step for physically consistent velocity features
+    dx = np.gradient(coordinates[:, 0]).astype(np.float32)
+    dy = np.gradient(coordinates[:, 1]).astype(np.float32)
+
+    if kind == "lunarlander":
+        recon[:, 0] = coordinates[:, 0]
+        if obs_dim > 1:
+            recon[:, 1] = coordinates[:, 1]
+        if obs_dim >= 6:
+            # ~5 Box2D frames per painted point (~0.1s/pt) -> normalized velocity ~ delta / 0.1
+            recon[:, 2] = np.clip(dx * 8.0, -0.85, 0.85)
+            recon[:, 3] = np.clip(dy * 8.0, -0.85, 0.85)
+            recon[:, 4] = np.clip(-dx * 1.5, -0.25, 0.25)
+            recon[:, 5] = np.gradient(recon[:, 4]).astype(np.float32) * 2.0
+        if obs_dim >= 8:
+            on_pad = (np.abs(coordinates[:, 0]) <= 0.22) & (coordinates[:, 1] <= 0.05) & (coordinates[:, 1] >= -0.14)
+            in_air = coordinates[:, 1] > 0.08
+            recon[in_air, 6] = 0.0
+            recon[in_air, 7] = 0.0
+            recon[on_pad, 2:6] *= 0.2
+            recon[on_pad, 6] = 1.0
+            recon[on_pad, 7] = 1.0
+    elif kind == "metaworld":
+        gx_val = coordinates[:, 0].copy()
+        gy_val = coordinates[:, 1].copy()
+        prev_coords = np.vstack([coordinates[0:1], coordinates[:-1]])
+        prev_gx = prev_coords[:, 0].copy()
+        prev_gy = prev_coords[:, 1].copy()
+        if tmeta.get("vecnorm") and "mean" in tmeta and "std" in tmeta:
+            m = tmeta["mean"]
+            s = tmeta["std"]
+            gx_val = (gx_val - float(m[0])) / max(float(s[0]), 1e-6)
+            gy_val = (gy_val - float(m[1])) / max(float(s[1]), 1e-6)
+            prev_gx = (prev_gx - float(m[0])) / max(float(s[0]), 1e-6)
+            prev_gy = (prev_gy - float(m[1])) / max(float(s[1]), 1e-6)
+        recon[:, 0] = gx_val
+        if obs_dim > 1:
+            recon[:, 1] = gy_val
+        # MetaWorld V3 stacks 2 frames of 18D state + 3D goal -> update previous-frame hand XY too
+        if obs_dim >= 36:
+            recon[:, 18] = prev_gx
+            recon[:, 19] = prev_gy
+    elif kind == "intersection":
+        recon[:, 0] = 1.0
+        if obs_dim > 1:
+            recon[:, 1] = coordinates[:, 0] / 80.0
+        if obs_dim > 2:
+            recon[:, 2] = -coordinates[:, 1] / 80.0
+        if obs_dim >= 5:
+            # Ego velocity along tangent (in Highway-env normalized units ~ m/s / 20)
+            recon[:, 3] = np.clip(dx * 0.35, -0.8, 0.8)
+            recon[:, 4] = np.clip(-dy * 0.35, -0.8, 0.8)
+        if obs_dim >= 7:
+            headings = np.arctan2(-dy, dx)
+            recon[:, 5] = np.cos(headings).astype(np.float32)
+            recon[:, 6] = np.sin(headings).astype(np.float32)
+    elif kind == "dash":
+        station_raw, lat_raw = dash_topdown_xy_to_frenet(coordinates, scenario_key="rough_road")
+        station_m = station_raw.astype(np.float32, copy=True)
+        lat_m = lat_raw.astype(np.float32, copy=True)
+        if tmeta.get("vecnorm") and "mean" in tmeta and "std" in tmeta:
+            m = tmeta["mean"]
+            s = tmeta["std"]
+            station_m = (station_m - float(m[0])) / max(float(s[0]), 1e-6)
+            lat_m = (lat_m - float(m[1])) / max(float(s[1]), 1e-6)
+        if obs_dim > 2:
+            recon[:, 2] = station_m
+        if obs_dim > 3:
+            recon[:, 3] = lat_m
+        if obs_dim > 7:
+            recon[:, 7] = (np.abs(lat_raw) > 3.75).astype(np.float32)
+
+    return recon
+
+
+def _load_or_fit_inverse_obs_handler(
+    environment_id: str,
+    experiment_id: int,
+    checkpoint_step: int | None,
+    projection_method: str,
+    start_id: int,
+    ref_bundle: dict[str, Any] | None,
+) -> tuple[InverseProjectionHandler | None, Path | None]:
+    """Load a cached `InverseProjectionHandler` (.pth) or fit and cache one on the checkpoint's rollouts."""
+    models_dir = Path("data") / "saved_projections" / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    env_clean = process_env_name(environment_id)
+    ckpt = ref_bundle["checkpoint"] if ref_bundle is not None else (checkpoint_step if checkpoint_step is not None else 0)
+
+    candidates: list[Path] = [
+        models_dir / f"{build_projection_hash(env_clean, experiment_id, ckpt, projection_method, start_id)}_inverse.pth",
+        models_dir / f"{legacy_projection_hash(env_clean, experiment_id, ckpt, projection_method)}_inverse.pth",
+    ]
+    if start_id != 0:
+        candidates.append(
+            models_dir / f"{build_projection_hash(env_clean, experiment_id, ckpt, projection_method, 0)}_inverse.pth"
+        )
+    for glob_pat in (
+        f"{env_clean}_{experiment_id}_*_{projection_method}_inverse.pth",
+        f"{env_clean}_*_{projection_method}_inverse.pth",
+    ):
+        for matched in sorted(models_dir.glob(glob_pat), key=lambda p: p.stat().st_mtime, reverse=True):
+            if matched not in candidates:
+                candidates.append(matched)
+
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                handler = InverseProjectionHandler(save_model=False, save_dir=str(models_dir))
+                handler.load_model(str(cand))
+                return handler, cand
+            except Exception as exc:
+                logger.warning("Failed loading cached inverse obs model %s: %s", cand, exc)
+
+    if ref_bundle is not None and len(ref_bundle["obs"]) >= 8:
+        try:
+            import torch
+
+            handler = InverseProjectionHandler(
+                model_type="mlp",
+                num_epochs=25,
+                batch_size=min(64, max(4, len(ref_bundle["obs"]) // 2)),
+                save_model=False,
+                save_dir=str(models_dir),
+            )
+            handler.fit(data=ref_bundle["obs"], coords=ref_bundle["coords"], validation_split=0.1, verbose=False)
+            save_target = models_dir / f"{build_projection_hash(env_clean, experiment_id, ckpt, projection_method, start_id)}_inverse.pth"
+            try:
+                torch.save(
+                    {
+                        "model_state_dict": handler.model.state_dict(),
+                        "model_type": handler.model_type,
+                        "data_shape": ref_bundle["obs"].shape,
+                        "hidden_dims": handler.hidden_dims,
+                    },
+                    save_target,
+                )
+            except Exception:
+                pass
+            return handler, save_target
+        except Exception as exc:
+            logger.warning("On-the-fly InverseProjectionHandler fit failed: %s", exc)
+
+    return None, None
+
+
+def _infer_actions_for_painted_trajectory(
+    painted_obs: np.ndarray,
+    coordinates: np.ndarray,
+    ref_bundle: dict[str, Any] | None,
+    db_env: Environment | None,
+    environment_id: str,
+    projection_method: str,
+) -> np.ndarray:
+    """Infer realistic actions along the painted trajectory via rollout transition k-NN + kinematic bounds."""
+    from scipy import spatial as sp_spatial
+
+    from rlhfblender.projections.generate_projections import get_spatial_env_spec, is_spatial_env_map
+
+    n_steps = int(painted_obs.shape[0])
+    act_info = (db_env.action_space_info or {}) if db_env is not None else {}
+    label_str = str(act_info.get("label") or "")
+    is_discrete = "discrete" in label_str.lower()
+    raw_shape = act_info.get("shape") or ([1] if is_discrete else [2])
+    act_dim = int(np.prod(raw_shape)) if isinstance(raw_shape, (list, tuple)) and len(raw_shape) > 0 else 1
+    low_bounds = act_info.get("low")
+    high_bounds = act_info.get("high")
+
+    inferred: np.ndarray | None = None
+    if ref_bundle is not None and len(ref_bundle["obs"]) >= 3:
+        r_obs = np.asarray(ref_bundle["obs"], dtype=np.float32)
+        r_act = np.asarray(ref_bundle["actions"])
+        r_done = np.asarray(ref_bundle["dones"], dtype=bool)
+        valid_idx = np.where(~r_done[:-1])[0]
+        if valid_idx.size >= 2 and r_obs.shape[1] == painted_obs.shape[1]:
+            s_cur = r_obs[valid_idx]
+            ds_cur = r_obs[valid_idx + 1] - s_cur
+            a_cur = r_act[valid_idx]
+
+            p_next = np.vstack([painted_obs[1:], painted_obs[-1:]])
+            dp_cur = p_next - painted_obs
+
+            s_mean = np.mean(s_cur, axis=0)
+            s_std = np.where(np.std(s_cur, axis=0) < 1e-6, 1.0, np.std(s_cur, axis=0))
+            ds_mean = np.mean(ds_cur, axis=0)
+            ds_std = np.where(np.std(ds_cur, axis=0) < 1e-6, 1.0, np.std(ds_cur, axis=0))
+
+            ref_feat = np.hstack([(s_cur - s_mean) / s_std, 2.0 * (ds_cur - ds_mean) / ds_std]).astype(np.float32)
+            qry_feat = np.hstack([(painted_obs - s_mean) / s_std, 2.0 * (dp_cur - ds_mean) / ds_std]).astype(np.float32)
+
+            k = min(7, len(ref_feat))
+            tree = sp_spatial.KDTree(ref_feat)
+            dists, nn_idx = tree.query(qry_feat, k=k)
+            if k == 1:
+                dists = dists[:, None]
+                nn_idx = nn_idx[:, None]
+            weights = 1.0 / (np.asarray(dists, dtype=np.float32) ** 2 + 1e-3)
+            weights /= np.sum(weights, axis=1, keepdims=True)
+
+            if is_discrete or (a_cur.ndim == 1 and np.issubdtype(a_cur.dtype, np.integer)):
+                a_flat = np.asarray(a_cur).reshape(len(a_cur), -1)
+                if a_flat.shape[1] == 1:
+                    chosen = np.zeros(n_steps, dtype=np.int64)
+                    for t_i in range(n_steps):
+                        votes: dict[int, float] = {}
+                        for j_i in range(k):
+                            cls = int(round(float(a_flat[nn_idx[t_i, j_i], 0])))
+                            votes[cls] = votes.get(cls, 0.0) + float(weights[t_i, j_i])
+                        chosen[t_i] = max(votes.items(), key=lambda kv: kv[1])[0]
+                    inferred = chosen if a_cur.ndim == 1 else chosen.reshape(n_steps, 1)
+                else:
+                    # One-hot discrete actions
+                    weighted_oh = np.sum(a_flat[nn_idx] * weights[:, :, None], axis=1)
+                    best_cls = np.argmax(weighted_oh, axis=1)
+                    oh_out = np.zeros_like(weighted_oh, dtype=np.float32)
+                    oh_out[np.arange(n_steps), best_cls] = 1.0
+                    inferred = oh_out
+            else:
+                a_mat = np.asarray(a_cur, dtype=np.float32).reshape(len(a_cur), -1)
+                inferred = np.sum(a_mat[nn_idx] * weights[:, :, None], axis=1).astype(np.float32)
+
+    if inferred is None:
+        if is_discrete:
+            inferred = np.zeros(n_steps, dtype=np.int64)
+        else:
+            inferred = np.zeros((n_steps, act_dim), dtype=np.float32)
+
+    # For MetaWorld direct tabletop coordinate painting, blend XY displacement directly into action[:, 0:2]
+    if (
+        not is_discrete
+        and inferred.ndim == 2
+        and inferred.shape[1] >= 2
+        and is_spatial_env_map(environment_id, projection_method)
+        and (get_spatial_env_spec(environment_id) or {}).get("kind") == "metaworld"
+    ):
+        dx = np.gradient(coordinates[:, 0]).astype(np.float32)
+        dy = np.gradient(coordinates[:, 1]).astype(np.float32)
+        inferred[:, 0] = np.clip(0.35 * inferred[:, 0] + 0.65 * np.clip(dx * 25.0, -1.0, 1.0), -1.0, 1.0)
+        inferred[:, 1] = np.clip(0.35 * inferred[:, 1] + 0.65 * np.clip(dy * 25.0, -1.0, 1.0), -1.0, 1.0)
+
+    if not is_discrete and inferred.ndim == 2 and low_bounds is not None and high_bounds is not None:
+        try:
+            lo = np.asarray(low_bounds, dtype=np.float32).reshape(1, -1)
+            hi = np.asarray(high_bounds, dtype=np.float32).reshape(1, -1)
+            if lo.shape[1] == inferred.shape[1] and hi.shape[1] == inferred.shape[1]:
+                inferred = np.clip(inferred, lo, hi)
+        except Exception:
+            pass
+
+    return inferred
+
+
+def _render_painted_states_preview(
+    exp: Experiment,
+    db_env: Environment,
+    states: list[Any],
+    output_dir: Path,
+    stem: str,
+    seed: int = 42,
+) -> tuple[Path | None, list[str], list[str]]:
+    """Render inverse-projected environment states using a single reusable env instance."""
+    warnings: list[str] = []
+    preview_frames: list[str] = []
+    if not states:
+        return None, preview_frames, warnings
+
+    env_lower = str(exp.env_id or "").lower()
+    if "dash-driving" in env_lower or "llm-chunk" in env_lower:
+        return None, preview_frames, warnings
+
+    renders: list[np.ndarray] = []
+    env_wrapper = None
+    env = None
+    try:
+        from multi_type_feedback.save_reset_wrapper import SaveResetEnvWrapper
+
+        from rlhfblender.data_collection.environment_handler import get_environment
+
+        env_wrapper = get_environment(
+            env_name=exp.env_id,
+            environment_config=exp.environment_config,
+            n_envs=1,
+            additional_packages=db_env.additional_gym_packages,
+            gym_entry_point=db_env.gym_entry_point,
+        )
+        base_env = env_wrapper.envs[0] if hasattr(env_wrapper, "envs") else env_wrapper
+        env = SaveResetEnvWrapper(base_env)
+        env.reset(seed=seed)
+
+        env_to_check = env.unwrapped if hasattr(env, "unwrapped") else env
+        rotate_corner = bool(
+            hasattr(env_to_check, "camera_name") and str(getattr(env_to_check, "camera_name", "")).startswith("corner")
+        )
+
+        for idx, state in enumerate(states):
+            if state is None:
+                continue
+            try:
+                inner_state = state.get("state") if isinstance(state, dict) and "state" in state else state
+                env.load_state({"state": inner_state, "observation": None})
+                frame = env.render()
+                if isinstance(frame, np.ndarray):
+                    if rotate_corner:
+                        frame = np.rot90(frame, k=2)
+                    renders.append(frame)
+            except Exception as exc:
+                if idx == 0:
+                    warnings.append(f"State preview render unavailable for {exp.env_id}: {exc}")
+                    break
+    except Exception as exc:
+        warnings.append(f"Could not initialize preview renderer for {exp.env_id}: {exc}")
+    finally:
+        try:
+            if env_wrapper is not None and hasattr(env_wrapper, "close"):
+                env_wrapper.close()
+            elif env is not None and hasattr(env, "close"):
+                env.close()
+        except Exception:
+            pass
+
+    if not renders:
+        return None, preview_frames, warnings
+
+    sample_count = min(6, len(renders))
+    sample_indices = np.linspace(0, len(renders) - 1, sample_count, dtype=int)
+    for s_idx in sample_indices:
+        try:
+            preview_frames.append(f"data:image/png;base64,{_frame_to_base64(renders[int(s_idx)])}")
+        except Exception:
+            pass
+
+    video_base = output_dir / stem
+    try:
+        encode_video(np.asarray(renders), str(video_base))
+        candidate_path = video_base.with_suffix(".mp4")
+        if candidate_path.exists():
+            return candidate_path, preview_frames, warnings
+    except Exception as exc:
+        warnings.append(f"Failed to encode painted trajectory video: {exc}")
+
+    return None, preview_frames, warnings
+
+
+@router.post("/paint_latent_trajectory")
+async def paint_latent_trajectory(request: Request):
+    """
+    Persist a user-painted 2D trajectory in projection space (either direct `EnvMap`
+    coordinates or learned `PCA` / `UMAP` / `t-SNE` embeddings), inverse-project it
+    into `(observations, actions[, env_states])`, and save a training-ready `.npz`
+    demonstration file for `DynamicRLHF`.
+    """
+    try:
+        from scipy import spatial as sp_spatial
+
+        from rlhfblender.projections.generate_projections import ENV_MAP_METHOD, is_spatial_env_map
+
+        request_data = await request.json()
+        raw_coordinates = request_data.get("coordinates")
+        if not raw_coordinates:
+            raise HTTPException(status_code=400, detail="coordinates are required")
+
+        raw_arr = np.asarray(raw_coordinates, dtype=np.float32)
+        if raw_arr.ndim != 2 or raw_arr.shape[1] != 2 or len(raw_arr) < 2:
+            raise HTTPException(status_code=400, detail="coordinates must be an array of at least two [x, y] pairs")
+
+        target_steps = _coerce_optional_int(request_data.get("target_steps"))
+        coordinates = _resample_painted_coordinates(raw_arr, target_steps=target_steps)
+
+        env_id = request_data.get("env_id")
+        exp_id = _coerce_optional_int(request_data.get("exp_id"))
+        if not env_id:
+            raise HTTPException(status_code=400, detail="env_id is required")
+        if exp_id is None:
+            raise HTTPException(status_code=400, detail="exp_id must be a valid integer")
+
+        checkpoint_step = _coerce_optional_int(request_data.get("checkpoint"))
+        start_id = normalize_start_id(request_data.get("start_id", 0))
+        session_id = str(request_data.get("session_id") or f"painted_{int(time.time() * 1000)}")
+        requested_method = str(request_data.get("projection_method") or ENV_MAP_METHOD)
+
+        exp = await db_handler.get_single_entry(database, Experiment, key=exp_id)
+        if exp is None:
+            raise HTTPException(status_code=404, detail=f"Experiment {exp_id} not found")
+        db_env = await db_handler.get_single_entry(database, Environment, key=env_id, key_column="registration_id")
+        if db_env is None:
+            raise HTTPException(status_code=404, detail=f"Environment {env_id} not found")
+
+        use_env_map = is_spatial_env_map(env_id, requested_method)
+        effective_method = ENV_MAP_METHOD if use_env_map else requested_method
+
+        ref_bundle = _load_rollout_transitions_for_painting(
+            environment_id=env_id,
+            experiment_id=exp_id,
+            checkpoint_step=checkpoint_step,
+            projection_method=effective_method,
+            start_id=start_id,
+            exp=exp,
+        )
+
+        warnings: list[str] = []
+        predicted_obs: np.ndarray | None = None
+        predicted_states: list[Any] = []
+        inverse_source = "unknown"
+        model_path_str: str | None = None
+        meta_path_str: str | None = None
+
+        if use_env_map:
+            predicted_obs = _reconstruct_env_map_painted_observations(
+                coordinates=coordinates,
+                environment_id=env_id,
+                ref_bundle=ref_bundle,
+                db_env=db_env,
+                exp=exp,
+            )
+            inverse_source = "env_map_direct"
+            if _is_lunar_lander_env(env_id):
+                base_lunar: dict[str, Any] | None = None
+                try:
+                    starts_meta = load_start_states_metadata(env_id, exp_id, checkpoint_step=checkpoint_step)
+                    matched = next((s for s in starts_meta if int(s.get("start_id", -1)) == start_id), None)
+                    if matched is None and starts_meta:
+                        matched = starts_meta[0]
+                    if isinstance(matched, dict):
+                        base_lunar = matched
+                except Exception:
+                    base_lunar = None
+                predicted_states = [_lunar_state_from_observation(obs_row, base_state=base_lunar) for obs_row in predicted_obs]
+        else:
+            obs_handler, obs_model_path = _load_or_fit_inverse_obs_handler(
+                environment_id=env_id,
+                experiment_id=exp_id,
+                checkpoint_step=checkpoint_step,
+                projection_method=effective_method,
+                start_id=start_id,
+                ref_bundle=ref_bundle,
+            )
+            if obs_handler is not None:
+                raw_pred = obs_handler.predict(coordinates)
+                predicted_obs = np.asarray(raw_pred, dtype=np.float32)
+                if predicted_obs.ndim > 2:
+                    predicted_obs = predicted_obs.reshape(predicted_obs.shape[0], -1)
+                inverse_source = "inverse_projection_mlp"
+                model_path_str = str(obs_model_path) if obs_model_path else None
+
+            meta_path, state_handler, _, state_model_path, joint_warnings = _find_joint_projection_metadata(
+                env_id,
+                exp_id,
+                effective_method,
+                checkpoint_step=checkpoint_step,
+                fallback_to_pca=(effective_method == "PCA"),
+            )
+            warnings.extend(joint_warnings)
+            if meta_path is not None:
+                meta_path_str = str(meta_path)
+            if state_handler is not None:
+                try:
+                    predicted_states = state_handler.predict(coordinates)
+                    if model_path_str is None and state_model_path is not None:
+                        model_path_str = str(state_model_path)
+                    if predicted_obs is None and predicted_states:
+                        flat_rows = []
+                        for st in predicted_states:
+                            if isinstance(st, dict):
+                                row_vals: list[float] = []
+                                for k_name in sorted(st.keys()):
+                                    row_vals.extend(np.asarray(st[k_name], dtype=np.float32).reshape(-1).tolist())
+                                flat_rows.append(row_vals)
+                        if flat_rows:
+                            cand_obs = np.asarray(flat_rows, dtype=np.float32)
+                            expected_shape = (db_env.observation_space_info or {}).get("shape")
+                            expected_dim = (
+                                int(np.prod(expected_shape))
+                                if isinstance(expected_shape, (list, tuple)) and len(expected_shape) > 0
+                                else cand_obs.shape[1]
+                            )
+                            if cand_obs.shape[1] == expected_dim:
+                                predicted_obs = cand_obs
+                                inverse_source = "inverse_state_projection"
+                except Exception as st_exc:
+                    warnings.append(f"Inverse state model prediction warning: {st_exc}")
+
+            if predicted_obs is None and ref_bundle is not None and len(ref_bundle["obs"]) > 0:
+                r_coords = ref_bundle["coords"]
+                r_obs = ref_bundle["obs"]
+                tree = sp_spatial.KDTree(r_coords)
+                k = min(6, len(r_obs))
+                dists, idxs = tree.query(coordinates, k=k)
+                if k == 1:
+                    dists = dists[:, None]
+                    idxs = idxs[:, None]
+                w = 1.0 / (np.asarray(dists, dtype=np.float32) ** 2 + 1e-4)
+                w /= np.sum(w, axis=1, keepdims=True)
+                predicted_obs = np.sum(r_obs[idxs] * w[:, :, None], axis=1).astype(np.float32)
+                inverse_source = "nearest_projection_interpolation"
+
+            if not predicted_states and predicted_obs is not None and _is_lunar_lander_env(env_id):
+                predicted_states = [_lunar_state_from_observation(obs_row) for obs_row in predicted_obs]
+
+        if predicted_obs is None or len(predicted_obs) == 0:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "No inverse projection model or reference rollout data found for this experiment/checkpoint. "
+                    "Load projection data first before painting a trajectory."
+                ),
+            )
+
+        inferred_actions = _infer_actions_for_painted_trajectory(
+            painted_obs=predicted_obs,
+            coordinates=coordinates,
+            ref_bundle=ref_bundle,
+            db_env=db_env,
+            environment_id=env_id,
+            projection_method=effective_method,
+        )
+
+        n_steps = int(len(coordinates))
+        rewards_arr = np.zeros(n_steps, dtype=np.float32)
+        dones_list = [False for _ in range(n_steps)]
+        dones_list[-1] = True
+        dones_arr = np.asarray(dones_list, dtype=bool)
+        episode_steps_arr = np.arange(n_steps, dtype=np.int32)
+        infos_arr = np.asarray([{"source": "latent_painter", "projection_coordinate": coordinates[i].tolist()} for i in range(n_steps)], dtype=object)
+        env_states_for_npz = (
+            np.asarray(predicted_states, dtype=object)
+            if len(predicted_states) == n_steps
+            else np.asarray([None for _ in range(n_steps)], dtype=object)
+        )
+
+        safe_session_id = _sanitize_component(session_id)
+        timestamp_ms = int(time.time() * 1000)
+        stem = f"{safe_session_id}_painted_{timestamp_ms}"
+
+        demo_output_dir = _build_painted_demo_output_dir(env_id, exp_id, checkpoint_step)
+        demo_npz_path = demo_output_dir / f"{stem}.npz"
+        np.savez(
+            demo_npz_path,
+            obs=np.asarray(predicted_obs, dtype=np.float32),
+            actions=inferred_actions,
+            rewards=rewards_arr,
+            dones=dones_arr,
+            infos=infos_arr,
+            env_states=env_states_for_npz,
+            episode_steps=episode_steps_arr,
+            episode_rewards=np.asarray([0.0], dtype=np.float32),
+            episode_lengths=np.asarray([n_steps], dtype=np.int32),
+        )
+
+        artifact_dir = _build_painted_trajectory_output_dir(env_id, exp_id, checkpoint_step)
+        artifact_path = artifact_dir / f"{stem}.json"
+        video_path, preview_frames, render_warnings = _render_painted_states_preview(
+            exp=exp,
+            db_env=db_env,
+            states=predicted_states,
+            output_dir=artifact_dir,
+            stem=stem,
+        )
+
+        serializable_states = convert_to_serializable(predicted_states) if predicted_states else []
+        state_keys = (
+            sorted(serializable_states[0].keys())
+            if serializable_states and isinstance(serializable_states[0], dict)
+            else []
+        )
+
+        payload: dict[str, Any] = {
+            "success": True,
+            "trajectory_id": stem,
+            "session_id": session_id,
+            "environment_id": env_id,
+            "experiment_id": exp_id,
+            "checkpoint": checkpoint_step,
+            "start_id": start_id,
+            "projection_method": effective_method,
+            "requested_projection_method": requested_method,
+            "joint_metadata_path": meta_path_str,
+            "inverse_model_path": model_path_str,
+            "inverse_source": inverse_source,
+            "projection": coordinates.tolist(),
+            "episode_indices": [0 for _ in range(n_steps)],
+            "rewards": rewards_arr.tolist(),
+            "dones": dones_list,
+            "state_keys": state_keys,
+            "demo_file": str(demo_npz_path),
+            "artifact_file": str(artifact_path),
+            "video_path": str(video_path) if video_path else None,
+            "preview_frames": preview_frames,
+            "num_steps": n_steps,
+            "obs_dim": int(predicted_obs.shape[1]) if predicted_obs.ndim == 2 else 1,
+            "action_dim": int(inferred_actions.shape[1]) if inferred_actions.ndim == 2 else 1,
+            "metadata": {
+                "source": "latent_painter",
+                "coordinate_space": "display",
+                "inverse_source": inverse_source,
+                "projection_method": effective_method,
+                "obs_dim": int(predicted_obs.shape[1]) if predicted_obs.ndim == 2 else 1,
+                "action_dim": int(inferred_actions.shape[1]) if inferred_actions.ndim == 2 else 1,
+            },
+            "warnings": [*warnings, *render_warnings],
+        }
+
+        with artifact_path.open("w", encoding="utf-8") as artifact_file:
+            json.dump(convert_to_serializable(payload), artifact_file, indent=2)
+
+        return JSONResponse(convert_to_serializable(payload))
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to paint latent trajectory")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {exc!s}")
+
+
 @router.post("/initialize_demo_from_coordinate")
 async def initialize_demo_from_coordinate(request: Request):
     """
@@ -2331,6 +3288,7 @@ async def initialize_demo_from_coordinate(request: Request):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal server error: {e!s}")
+
 
 
 @router.on_event("shutdown")

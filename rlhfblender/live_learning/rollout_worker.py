@@ -14,6 +14,7 @@ are executed in ``spawn``-ed worker processes.
 from __future__ import annotations
 
 import os
+import pickle
 import random
 import time
 from typing import Any
@@ -205,32 +206,79 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
         os.makedirs(directory, exist_ok=True)
 
     base_seed = int(reset_seed) if reset_seed is not None else int(time.time() * 1000) % 100_000
+    start_id = int(task.get("start_id", 0))
+    fixed_env_seed = task.get("fixed_env_seed")
+    reset_options = task.get("reset_options")
+    initial_state_path = task.get("initial_state_path")
+    initial_state = None
+    if initial_state_path and os.path.isfile(initial_state_path):
+        try:
+            with open(initial_state_path, "rb") as sf:
+                loaded_st = pickle.load(sf)
+            initial_state = loaded_st[0] if isinstance(loaded_st, list) and loaded_st else loaded_st
+        except Exception as exc:
+            print(f"[live-learning worker] could not load initial state {initial_state_path}: {exc}")
+
     results: list[dict[str, Any]] = []
     for episode_idx in task["episode_indices"]:
-        ep_seed = (base_seed * 1009 + int(episode_idx) * 9176 + 17) & 0x7FFFFFFF
-        np.random.seed(ep_seed)
-        random.seed(ep_seed)
-        try:
-            import torch
-
-            torch.manual_seed(ep_seed)
-        except Exception:
-            pass
-        try:
-            env.action_space.seed(ep_seed)
-        except Exception:
-            pass
-        # Pre-seed ``env.unwrapped._np_random`` BEFORE ``env.reset()`` because MetaWorld's
-        # ``RandomTaskSelectWrapper.reset()`` calls ``_set_random_task()`` (using ``self.np_random``)
-        # before forwarding ``seed`` to ``super().reset(seed=...)``.
-        try:
-            env.unwrapped._np_random, _ = gym_seeding.np_random(ep_seed)
-            obs, _ = env.reset()
-        except Exception:
+        ep_seed = (base_seed * 1009 + start_id * 31337 + int(episode_idx) * 9176 + 17) & 0x7FFFFFFF
+        if fixed_env_seed is not None or initial_state is not None:
+            env_reset_seed = int(fixed_env_seed) if fixed_env_seed is not None else (100 + start_id * 137)
             try:
-                obs, _ = env.reset(seed=ep_seed)
-            except TypeError:
+                env.unwrapped._np_random, _ = gym_seeding.np_random(env_reset_seed)
+                if reset_options:
+                    obs, _ = env.reset(seed=env_reset_seed, options=dict(reset_options))
+                else:
+                    obs, _ = env.reset(seed=env_reset_seed)
+            except Exception:
+                try:
+                    obs, _ = env.reset(seed=env_reset_seed)
+                except TypeError:
+                    obs, _ = env.reset()
+            if initial_state is not None and hasattr(env, "load_state"):
+                try:
+                    restored_obs = env.load_state(initial_state)
+                    if restored_obs is not None:
+                        obs = restored_obs
+                except Exception as exc:
+                    print(f"[live-learning worker] load_state fallback for start_{start_id}: {exc}")
+            # Seed policy/action RNGs AFTER restoring the shared start state so rollouts diverge stochastically
+            np.random.seed(ep_seed)
+            random.seed(ep_seed)
+            try:
+                import torch
+
+                torch.manual_seed(ep_seed)
+            except Exception:
+                pass
+            try:
+                env.action_space.seed(ep_seed)
+            except Exception:
+                pass
+        else:
+            np.random.seed(ep_seed)
+            random.seed(ep_seed)
+            try:
+                import torch
+
+                torch.manual_seed(ep_seed)
+            except Exception:
+                pass
+            try:
+                env.action_space.seed(ep_seed)
+            except Exception:
+                pass
+            # Pre-seed ``env.unwrapped._np_random`` BEFORE ``env.reset()`` because MetaWorld's
+            # ``RandomTaskSelectWrapper.reset()`` calls ``_set_random_task()`` (using ``self.np_random``)
+            # before forwarding ``seed`` to ``super().reset(seed=...)``.
+            try:
+                env.unwrapped._np_random, _ = gym_seeding.np_random(ep_seed)
                 obs, _ = env.reset()
+            except Exception:
+                try:
+                    obs, _ = env.reset(seed=ep_seed)
+                except TypeError:
+                    obs, _ = env.reset()
 
         obs_list, act_list, rew_list, done_list, state_list, render_list = [], [], [], [], [], []
         ep_render = render
@@ -319,10 +367,12 @@ def collect_episodes(task: dict[str, Any]) -> list[dict[str, Any]]:
 
         results.append(
             {
+                "start_id": start_id,
                 "episode_idx": episode_idx,
                 "obs": obs_arr.astype(np.float32, copy=False),
                 "actions": act_arr.astype(np.float32, copy=False),
                 "rewards": rew_arr,
+                "output_name": output_name,
             }
         )
 

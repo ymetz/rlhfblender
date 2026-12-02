@@ -88,8 +88,9 @@ class Target(BaseModel):
     target_id: str = ""
     origin: Origin = Origin.offline
     timestamp: int = -1
-    # Store the actual trajectory data
+    # Store the actual trajectory data or path to a generated/painted trajectory NPZ
     data: list[tuple] | None = None  # List of (obs, action, reward) tuples
+    path: str | None = None
 
     # Episode reference information (replaces string reference)
     env_name: str = ""

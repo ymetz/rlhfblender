@@ -707,13 +707,55 @@ async def register_experiment(
     await add_to_project(project=project, env=env_id, exp=exp_name)
 
 
-_DASH_DEFAULT_SCENARIOS: list[tuple[str, str]] = [
-    ("rough_road", "Rough Road"),
-    ("one_car_overtake", "One-Car Overtake"),
-    ("two_car_overtake", "Two-Car Overtake"),
-    ("dodging_a_speeder", "Dodging a Speeder"),
-    ("merging_into_slower_traffic", "Merging Traffic"),
-    ("negotiating_crosswalks", "Crosswalks"),
+_DASH_DEFAULT_START_SPECS: list[dict[str, Any]] = [
+    {
+        "subtitle": "Straight Approach",
+        "scenario_name": "rough_road",
+        "reset_options": {
+            "scenarioName": "rough_road",
+            "startMode": "manual",
+            "clearRecording": True,
+            "startStation": 2.0,
+            "startLatitude": 1.85,
+            "initialSpeed": 6.5,
+        },
+    },
+    {
+        "subtitle": "S-Bend Obstacles",
+        "scenario_name": "rough_road",
+        "reset_options": {
+            "scenarioName": "rough_road",
+            "startMode": "manual",
+            "clearRecording": True,
+            "startStation": 26.0,
+            "startLatitude": 1.55,
+            "initialSpeed": 5.0,
+        },
+    },
+    {
+        "subtitle": "Curve Approach",
+        "scenario_name": "rough_road",
+        "reset_options": {
+            "scenarioName": "rough_road",
+            "startMode": "manual",
+            "clearRecording": True,
+            "startStation": 74.0,
+            "startLatitude": 0.55,
+            "initialSpeed": 5.0,
+        },
+    },
+    {
+        "subtitle": "Upper Sweeping Curve",
+        "scenario_name": "rough_road",
+        "reset_options": {
+            "scenarioName": "rough_road",
+            "startMode": "manual",
+            "clearRecording": True,
+            "startStation": 146.0,
+            "startLatitude": -0.9,
+            "initialSpeed": 6.5,
+        },
+    },
 ]
 
 
@@ -768,7 +810,9 @@ def _build_start_specs_for_run(benchmark_run: dict[str, Any], env_id: str) -> li
                 }
             )
         elif "dash-driving" in env_id.lower():
-            scen_key, scen_title = _DASH_DEFAULT_SCENARIOS[sid % len(_DASH_DEFAULT_SCENARIOS)]
+            dash_preset = _DASH_DEFAULT_START_SPECS[sid % len(_DASH_DEFAULT_START_SPECS)]
+            scen_title = str(dash_preset["subtitle"])
+            scen_key = str(dash_preset["scenario_name"])
             short_label = f"Start {sid + 1}"
             specs.append(
                 {
@@ -778,7 +822,7 @@ def _build_start_specs_for_run(benchmark_run: dict[str, Any], env_id: str) -> li
                     "scenario_name": scen_key,
                     "label": f"{short_label}: {scen_title}",
                     "seed": seed_val,
-                    "reset_options": {"scenarioName": scen_key, "startMode": "manual", "clearRecording": True},
+                    "reset_options": dict(dash_preset["reset_options"]),
                 }
             )
         else:

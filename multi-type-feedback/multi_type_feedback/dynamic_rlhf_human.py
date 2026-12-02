@@ -1760,9 +1760,9 @@ class DynamicRLHF:
                         print(f"Loading {feedback_type} feedback from {type_file_path}")
 
                         try:
-                            # Create environment for demonstrative feedback if needed
+                            # Create environment for demonstrative / corrective feedback if needed
                             env = None
-                            if feedback_type == "demonstrative":
+                            if feedback_type in ("demonstrative", "corrective"):
                                 from multi_type_feedback.utils import TrainingUtils
 
                                 env = TrainingUtils.setup_environment(self.env_name, self.seed, env_kwargs=self.env_kwargs)

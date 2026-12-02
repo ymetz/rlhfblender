@@ -189,10 +189,74 @@ class _DashRuntime:
         return future.result(timeout=timeout)
 
     def env_reset(self, options: dict[str, Any]) -> dict[str, Any]:
-        return self._submit(self._page.evaluate("(opts) => window.simulator.envReset(opts)", options))
+        return self._submit(
+            self._page.evaluate(
+                """
+                (opts) => {
+                    const sim = window.simulator;
+                    const res = sim.envReset(opts || {});
+                    const hasStation = opts && opts.startStation !== undefined && opts.startStation !== null;
+                    const hasLat = opts && opts.startLatitude !== undefined && opts.startLatitude !== null;
+                    const hasHeading = opts && opts.startHeadingOffset !== undefined && opts.startHeadingOffset !== null;
+                    const hasSpeed = opts && opts.initialSpeed !== undefined && opts.initialSpeed !== null;
+                    if ((hasStation || hasLat || hasHeading || hasSpeed) && sim.editor && sim.editor.lanePath && sim.editor.lanePath.anchors.length > 1) {
+                        const targetStation = hasStation ? Math.max(0, Number(opts.startStation) || 0) : 0;
+                        const samples = sim.editor.lanePath.sampleStations(targetStation, 1, 0);
+                        const sample = samples && samples[0] ? samples[0] : null;
+                        if (sample) {
+                            const defaultLat = (sim.pathPlannerConfigEditor?.config?.roadWidth || 7.4) / 4 * (Math.sign(sim.editor.lanePreference) || 1);
+                            const lat = hasLat ? (Number(opts.startLatitude) || 0) : defaultLat;
+                            const nx = -Math.sin(sample.rot);
+                            const ny = Math.cos(sample.rot);
+                            const headingOffset = hasHeading ? (Number(opts.startHeadingOffset) || 0) : 0;
+                            sim.aroundAnchorIndex = null;
+                            sim.car.setPose(sample.pos.x + nx * lat, sample.pos.y + ny * lat, sample.rot + headingOffset);
+                            sim.car.velocity = hasSpeed ? Number(opts.initialSpeed) : sim.editor.initialSpeed;
+                            sim.car.wheelAngle = 0;
+                            if (typeof sim._resetChaseCamera === 'function') sim._resetChaseCamera();
+                            if (typeof sim._resetTopDownCamera === 'function') sim._resetTopDownCamera();
+                            const laneInfo = sim._laneInfoForPose ? sim._laneInfoForPose() : null;
+                            sim.rlLastStation = laneInfo ? (Number(laneInfo.station) || targetStation) : targetStation;
+                            sim.rlLastSteer = 0;
+                            sim.rlEpisodeStep = 0;
+                        }
+                    }
+                    if (sim.renderer && sim.scene && sim.camera) {
+                        sim.renderer.render(sim.scene, sim.camera);
+                    }
+                    const obs = sim._buildObservation();
+                    const pos = sim.car && sim.car.position ? { carX: Number(sim.car.position.x), carY: Number(sim.car.position.y) } : {};
+                    return {
+                        observation: obs,
+                        info: Object.assign({}, (res && res.info) || {}, pos)
+                    };
+                }
+                """,
+                options,
+            )
+        )
 
     def env_step(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self._submit(self._page.evaluate("(a) => window.simulator.envStep(a)", payload))
+        step_opts = self.rl_config or {}
+        return self._submit(
+            self._page.evaluate(
+                """
+                ({ action, opts }) => {
+                    const sim = window.simulator;
+                    if (sim.rlConfig && opts) {
+                        Object.assign(sim.rlConfig, opts);
+                    }
+                    const res = sim.envStep(action, opts || {});
+                    if (sim.renderer && sim.scene && sim.camera) {
+                        sim.renderer.render(sim.scene, sim.camera);
+                    }
+                    const pos = sim.car && sim.car.position ? { carX: Number(sim.car.position.x), carY: Number(sim.car.position.y) } : {};
+                    return Object.assign({}, res, { info: Object.assign({}, (res && res.info) || {}, pos) });
+                }
+                """,
+                {"action": payload, "opts": step_opts},
+            )
+        )
 
     def capture_state_snapshot(self) -> dict[str, Any] | None:
         return self._submit(
@@ -213,24 +277,53 @@ class _DashRuntime:
         snapshot: dict[str, Any] | None,
         reset_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if snapshot is None and reset_options:
+            return self.env_reset(reset_options)
         return self._submit(
             self._page.evaluate(
                 """
                 ({ snapshot, resetOptions }) => {
+                    const sim = window.simulator;
                     if (resetOptions && Object.keys(resetOptions).length > 0) {
-                        window.simulator.envReset(resetOptions);
+                        sim.envReset(resetOptions);
                     }
-                    if (snapshot && typeof window.simulator._applyStateSnapshot === 'function') {
-                        window.simulator._applyStateSnapshot(snapshot);
-                        window.simulator.pauseScenario();
-                        window.simulator.rlEpisodeStep = 0;
-                        window.simulator.rlLastSteer = 0;
-                        const laneInfo = window.simulator._laneInfoForPose ? window.simulator._laneInfoForPose() : null;
-                        window.simulator.rlLastStation = laneInfo ? (Number(laneInfo.station) || 0) : 0;
+                    if (snapshot && typeof sim._applyStateSnapshot === 'function') {
+                        sim._applyStateSnapshot(snapshot);
+                        sim.pauseScenario();
+                        sim.rlEpisodeStep = 0;
+                        sim.rlLastSteer = 0;
+                        const laneInfo = sim._laneInfoForPose ? sim._laneInfoForPose() : null;
+                        sim.rlLastStation = laneInfo ? (Number(laneInfo.station) || 0) : 0;
+                    } else if (resetOptions) {
+                        const opts = resetOptions;
+                        const hasStation = opts.startStation !== undefined && opts.startStation !== null;
+                        const hasLat = opts.startLatitude !== undefined && opts.startLatitude !== null;
+                        const hasSpeed = opts.initialSpeed !== undefined && opts.initialSpeed !== null;
+                        if ((hasStation || hasLat || hasSpeed) && sim.editor && sim.editor.lanePath && sim.editor.lanePath.anchors.length > 1) {
+                            const targetStation = hasStation ? Math.max(0, Number(opts.startStation) || 0) : 0;
+                            const samples = sim.editor.lanePath.sampleStations(targetStation, 1, 0);
+                            const sample = samples && samples[0] ? samples[0] : null;
+                            if (sample) {
+                                const defaultLat = (sim.pathPlannerConfigEditor?.config?.roadWidth || 7.4) / 4 * (Math.sign(sim.editor.lanePreference) || 1);
+                                const lat = hasLat ? (Number(opts.startLatitude) || 0) : defaultLat;
+                                sim.aroundAnchorIndex = null;
+                                sim.car.setPose(sample.pos.x - Math.sin(sample.rot) * lat, sample.pos.y + Math.cos(sample.rot) * lat, sample.rot);
+                                sim.car.velocity = hasSpeed ? Number(opts.initialSpeed) : sim.editor.initialSpeed;
+                                sim.car.wheelAngle = 0;
+                                if (typeof sim._resetChaseCamera === 'function') sim._resetChaseCamera();
+                                if (typeof sim._resetTopDownCamera === 'function') sim._resetTopDownCamera();
+                                const laneInfo = sim._laneInfoForPose ? sim._laneInfoForPose() : null;
+                                sim.rlLastStation = laneInfo ? (Number(laneInfo.station) || targetStation) : targetStation;
+                                sim.rlEpisodeStep = 0;
+                            }
+                        }
+                    }
+                    if (sim.renderer && sim.scene && sim.camera) {
+                        sim.renderer.render(sim.scene, sim.camera);
                     }
                     return {
-                        observation: window.simulator._buildObservation(),
-                        info: { mode: window.simulator.carControllerMode }
+                        observation: sim._buildObservation(),
+                        info: { mode: sim.carControllerMode }
                     };
                 }
                 """,
@@ -272,7 +365,7 @@ class DashDrivingGymEnv(gym.Env):
     `window.simulator.envReset` and `window.simulator.envStep`.
     """
 
-    metadata = {"render_modes": ["human", "none", "rgb_array"], "render_fps": 30}
+    metadata = {"render_modes": ["human", "none", "rgb_array"], "render_fps": 20}
 
     def __init__(
         self,
@@ -305,7 +398,14 @@ class DashDrivingGymEnv(gym.Env):
             "startMode": "manual",
             "clearRecording": True,
         }
-        self._rl_config = rl_config
+        default_rl_cfg: dict[str, Any] = {
+            "dt": 1.0 / 60.0,
+            "actionRepeat": 3,
+            "maxSteps": 2000,
+        }
+        if isinstance(rl_config, dict):
+            default_rl_cfg.update(rl_config)
+        self._rl_config = default_rl_cfg
 
         self._playwright = None
         self._browser = None
@@ -479,7 +579,7 @@ def register_dash_driving_envs() -> None:
         gym.register(
             id="dash-driving-v0",
             entry_point="rlhfblender.data_collection.dash_driving_gym_env:DashDrivingGymEnv",
-            max_episode_steps=300,
+            max_episode_steps=400,
         )
 
 

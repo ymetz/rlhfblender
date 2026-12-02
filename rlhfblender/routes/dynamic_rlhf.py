@@ -45,7 +45,8 @@ LIVE_PROJECT = os.environ.get("RLHFBLENDER_LIVE_PROJECT", "RLHF-Blender-Live")
 # containers (<= 6 GiB RAM), DummyVecEnv steps at 15K-50K steps/s in-process with zero extra RAM.
 DEFAULT_RL_STEPS = 100_000
 DEFAULT_VEC_ENV_TYPE = "dummy"
-DEFAULT_TRAJECTORIES_PER_PHASE = 15
+DEFAULT_LIVE_NUM_START_STATES = 4
+DEFAULT_TRAJECTORIES_PER_PHASE = 16
 DEFAULT_PHASE1_COMPARISONS = 20
 DEFAULT_SUBSEQUENT_COMPARISONS = 15
 
@@ -74,8 +75,7 @@ DEFAULT_CONTAINER_METAWORLD_PPO_HYPERPARAMS = {
     "target_kl": 0.02,
 }
 
-# Lightweight continuous control (LunarLanderContinuous-v3, etc.): 8 in-process DummyVecEnv
-# instances step at ~40K steps/s with < 50 MB RAM.
+# Lightweight continuous control: 8 in-process DummyVecEnv instances step at ~40K steps/s with < 50 MB RAM.
 DEFAULT_LIGHTWEIGHT_PPO_HYPERPARAMS = {
     "n_envs": 8,
     "n_steps": 256,
@@ -83,6 +83,16 @@ DEFAULT_LIGHTWEIGHT_PPO_HYPERPARAMS = {
     "n_epochs": 10,
     "clip_range": 0.2,
     "target_kl": 0.02,
+}
+
+# Tuned LunarLander PPO defaults: smaller minibatches (128) and no target_kl early-stopping so
+# 40,960-step live rounds get enough gradient updates to learn touchdown control while staying fast (~4s).
+DEFAULT_LUNARLANDER_PPO_HYPERPARAMS = {
+    "n_envs": 8,
+    "n_steps": 512,
+    "batch_size": 128,
+    "n_epochs": 6,
+    "clip_range": 0.2,
 }
 
 DEFAULT_HIGHWAY_PPO_HYPERPARAMS = {
@@ -136,6 +146,15 @@ def default_vec_env_type(env_id: str | None = None) -> str:
     return "dummy"
 
 
+def default_segment_length(env_id: str | None = None) -> int:
+    """Environment-appropriate default candidate rollout horizon (in steps)."""
+    lower = str(env_id or "").lower()
+    if "lunarlander" in lower:
+        # LunarLander controlled braking descent + Box2D sleep settle takes ~220-340 steps.
+        return 350
+    return 200
+
+
 def default_rl_steps_per_iteration(env_id: str | None = None) -> int:
     """Environment-appropriate default RL training step budget per live iteration."""
     env_override = _parse_int(os.environ.get("RLHFBLENDER_LIVE_RL_STEPS"), None)
@@ -149,7 +168,7 @@ def default_rl_steps_per_iteration(env_id: str | None = None) -> int:
     if "highway" in lower or "intersection" in lower or "roundabout" in lower or "merge" in lower:
         return 16_384
     if "lunarlander" in lower:
-        return 20_480
+        return 40_960
     if _is_metaworld_env(lower):
         return 49_152 if pipeline.is_memory_constrained() else DEFAULT_RL_STEPS
     return 20_480 if pipeline.is_memory_constrained() else DEFAULT_RL_STEPS
@@ -169,6 +188,8 @@ def effective_rl_hyperparams(
             defaults = dict(DEFAULT_LLM_ENV_PPO_HYPERPARAMS)
         elif "highway" in lower or "intersection" in lower or "roundabout" in lower or "merge" in lower:
             defaults = dict(DEFAULT_HIGHWAY_PPO_HYPERPARAMS)
+        elif "lunarlander" in lower:
+            defaults = dict(DEFAULT_LUNARLANDER_PPO_HYPERPARAMS)
         elif _is_metaworld_env(lower):
             defaults = dict(
                 DEFAULT_CONTAINER_METAWORLD_PPO_HYPERPARAMS
@@ -323,10 +344,15 @@ def parse_live_options(query_params: Any, body: dict[str, Any] | None) -> dict[s
     raw_vec_env_type = pick("vec_env_type") or os.environ.get("RLHFBLENDER_LIVE_VEC_ENV")
     vec_env_type = str(raw_vec_env_type).strip().lower() if raw_vec_env_type else None
 
+    raw_seg_len = _parse_int(pick("segment_length"), None)
+    n_trajectories = max(1, _parse_int(pick("n_trajectories"), DEFAULT_TRAJECTORIES_PER_PHASE))
+    default_starts = min(DEFAULT_LIVE_NUM_START_STATES, n_trajectories)
+    num_start_states = max(1, min(n_trajectories, _parse_int(pick("num_start_states"), default_starts)))
     return {
         "compute_projections": _parse_bool(pick("compute_projections"), True),
-        "n_trajectories": max(1, _parse_int(pick("n_trajectories"), DEFAULT_TRAJECTORIES_PER_PHASE)),
-        "segment_length": max(1, _parse_int(pick("segment_length"), 200)),
+        "n_trajectories": n_trajectories,
+        "num_start_states": num_start_states,
+        "segment_length": max(1, raw_seg_len) if raw_seg_len is not None else None,
         "rl_steps_per_iteration": _parse_int(
             pick("rl_steps_per_iteration"), _parse_int(os.environ.get("RLHFBLENDER_LIVE_RL_STEPS"), None)
         ),
@@ -499,7 +525,7 @@ async def initialize_dynamic_rlhf_session(
             env_name=exp.env_id,
             env_kwargs=env_kwargs,
             algorithm=exp.algorithm,
-            feedback_types=["evaluative", "comparative", "demonstrative", "descriptive"],
+            feedback_types=["evaluative", "comparative", "demonstrative", "corrective", "descriptive"],
             nr_of_iterations=num_iterations,
             n_feedback_per_iteration=n_feedback_per_iteration,
             feedback_buffer_size=1000,
@@ -1173,6 +1199,17 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
             await asyncio.to_thread(drlhf.save, checkpoint_save_path, checkpoint_step, str(exp_id))
             return time.time() - t_save
 
+        seg_length = options["segment_length"] or default_segment_length(env_name)
+        num_starts = max(1, min(n_trajectories, int(options.get("num_start_states") or DEFAULT_LIVE_NUM_START_STATES)))
+        start_specs = await asyncio.to_thread(
+            pipeline.ensure_live_start_states,
+            env_name,
+            drlhf.env_kwargs,
+            exp_id,
+            drlhf.seed,
+            num_starts,
+            max(1, round(n_trajectories / num_starts)),
+        )
         episodes, timings["saving_checkpoint"] = await asyncio.gather(
             asyncio.to_thread(
                 pipeline.collect_live_episodes,
@@ -1180,10 +1217,13 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
                 rollout_policy_path,
                 output_name,
                 n_trajectories,
-                options["segment_length"],
+                seg_length,
                 1000 * (phase + 1),
                 n_workers,
                 progress,
+                start_specs,
+                exp_id,
+                checkpoint_step,
             ),
             _save_checkpoint(),
         )
@@ -1214,21 +1254,25 @@ async def run_training_iteration_background(session_id: str, phase: int) -> None
         # Step 6: 2D projection + reward/uncertainty grid, only needed by the visual interactive UI
         if options["compute_projections"]:
             t = _stage("generating_projections")
+            from rlhfblender.projections.generate_projections import ENV_MAP_METHOD, has_spatial_env_map
+
             reward_model_path, reward_model_type = _select_reward_model(session.get("last_saved_models") or {})
             exp: Experiment = await db_handler.get_single_entry(database, Experiment, key=exp_id)
             base_experiment_id = session.get("base_experiment_id")
+            default_live_proj = ENV_MAP_METHOD if has_spatial_env_map(env_name) else "PCA"
             job = {
                 "experiment_name": exp.exp_name,
                 "experiment_id": exp_id,
                 "env_id": env_name,
                 "checkpoint_step": checkpoint_step,
-                "projection_method": "PCA",
+                "projection_method": default_live_proj,
                 "joint_projection_path": resolve_joint_projection_path(env_name, base_experiment_id or exp_id, "PCA"),
                 "reward_model_path": reward_model_path,
                 "reward_model_type": reward_model_type,
                 "policy_model_path": session.get("last_saved_agent"),
                 "policy_algorithm": str(exp.algorithm).lower(),
                 "state_file": session.get("last_saved_state"),
+                "start_ids": [int(s["start_id"]) for s in start_specs],
             }
             projection_result = await pipeline.run_projection_job_async(job)
             if projection_result.get("error"):

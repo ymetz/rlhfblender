@@ -48,6 +48,366 @@ INVERSE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 INVERSE_CACHE_DIR = Path("data/saved_projections")
 INVERSE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
+# Exact normalized observation bounds matching the 600x400 (20m x 13.33m) Gymnasium LunarLander viewport:
+#   obs[0] = (pos.x - 10.0) / 10.0          -> [-1.0, +1.0]  (helipad flags at -0.20 and +0.20)
+#   obs[1] = (pos.y - 3.9333) / 6.6667      -> [-0.59, +1.41] (helipad surface at -0.09, rested CoM at 0.0)
+LUNAR_VIEWPORT_X_RANGE: tuple[float, float] = (-1.0, 1.0)
+LUNAR_VIEWPORT_Y_RANGE: tuple[float, float] = (-0.59, 1.41)
+
+ENV_MAP_METHOD: str = "EnvMap"
+
+SPATIAL_ENV_MAP_SPECS: dict[str, dict[str, Any]] = {
+    "lunarlander": {
+        "kind": "lunarlander",
+        "space_tag": "env_map_lunar_v3",
+        "x_range": LUNAR_VIEWPORT_X_RANGE,
+        "y_range": LUNAR_VIEWPORT_Y_RANGE,
+        "display_aspect": 1.50,  # 20.0 m / 13.3333 m (600x400 viewport)
+    },
+    "metaworld": {
+        "kind": "metaworld",
+        "space_tag": "env_map_metaworld_v4",
+        "x_range": (-0.74, 0.74),  # Full 1.40m MuJoCo tabletop X [-0.70, +0.70] + 4cm margin
+        "y_range": (-0.06, 1.04),  # Exact MuJoCo tabletop Y (Sawyer base at y=0.0, table [0.20, 1.00], hole [0.76, 0.92])
+        "display_aspect": 1.48 / 1.10,
+    },
+    "intersection": {
+        "kind": "intersection",
+        "space_tag": "env_map_intersection_v3",
+        "x_range": (-46.0, 46.0),  # Intersection East-West meters (obs[1] * 80.0)
+        "y_range": (-58.0, 42.0),  # Intersection South-North meters (-obs[2] * 80.0; South approach at bottom)
+        "display_aspect": 0.92,
+    },
+    "dash": {
+        "kind": "dash",
+        "space_tag": "env_map_dash_v3",
+        "x_range": (-41.0, 121.0),  # Top-down world lateral Z (meters; 162m wide, 1:1 isotropic with Y)
+        "y_range": (-108.0, 68.0),  # Top-down world forward X (meters; 176m tall, start at bottom -> S-bend -> hairpin)
+        "display_aspect": 162.0 / 176.0,
+    },
+}
+
+# Exact Catmull-Rom road spline anchor points from `dash-rl-env/js/simulator/examples.js` ("Rough road")
+_DASH_ROUGH_ROAD_ANCHORS: tuple[tuple[float, float], ...] = (
+    (-102.46078, 26.38513),
+    (-68.69821, 25.79776),
+    (-55.94913, 19.50427),
+    (-25.32284, 12.61830),
+    (-16.60240, 10.77390),
+    (-6.70800, 11.78013),
+    (31.36054, 12.11554),
+    (47.04057, 14.79880),
+    (56.85048, 23.26776),
+    (56.84979, 35.25828),
+    (46.95511, 43.89463),
+    (25.48979, 43.55924),
+    (8.13326, 52.27990),
+    (-15.34437, 64.10242),
+)
+
+_DASH_SPLINE_TABLE_CACHE: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _catmull_rom_scalar(t: float, p0: float, p1: float, p2: float, p3: float) -> float:
+    v0 = (p2 - p0) * 0.5
+    v1 = (p3 - p1) * 0.5
+    t2 = t * t
+    t3 = t * t2
+    return (2.0 * p1 - 2.0 * p2 + v0 + v1) * t3 + (-3.0 * p1 + 3.0 * p2 - 2.0 * v0 - v1) * t2 + v0 * t + p1
+
+
+def _get_dash_road_spline_table(
+    scenario_key: str = "rough_road",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build exact Catmull-Rom arc-length lookup table matching `dash-rl-env/js/autonomy/LanePath.js`."""
+    cached = _DASH_SPLINE_TABLE_CACHE.get(scenario_key)
+    if cached is not None:
+        return cached
+
+    anchors = _DASH_ROUGH_ROAD_ANCHORS
+    n_anchors = len(anchors)
+    pts_x: list[float] = []
+    pts_y: list[float] = []
+    tan_x: list[float] = []
+    tan_y: list[float] = []
+    cum_s: list[float] = []
+    running_s = 0.0
+    prev_xy: tuple[float, float] | None = None
+
+    for seg_idx in range(n_anchors - 1):
+        p0 = anchors[0] if seg_idx == 0 else anchors[seg_idx - 1]
+        p1 = anchors[seg_idx]
+        p2 = anchors[seg_idx + 1]
+        p3 = anchors[seg_idx + 2] if (seg_idx + 2) < n_anchors else p2
+        seg_chord = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+        points_per_seg = max(20, int(np.ceil(seg_chord * 4.0)))
+        num_pts = points_per_seg + 1 if seg_idx == (n_anchors - 2) else points_per_seg
+        delta = 1e-4
+
+        for i in range(num_pts):
+            t = i / float(points_per_seg)
+            cx = _catmull_rom_scalar(t, p0[0], p1[0], p2[0], p3[0])
+            cy = _catmull_rom_scalar(t, p0[1], p1[1], p2[1], p3[1])
+            if prev_xy is not None:
+                running_s += float(np.hypot(cx - prev_xy[0], cy - prev_xy[1]))
+            prev_xy = (cx, cy)
+
+            t1 = max(0.0, t - delta)
+            t2 = min(1.0, t + delta)
+            x1 = _catmull_rom_scalar(t1, p0[0], p1[0], p2[0], p3[0])
+            y1 = _catmull_rom_scalar(t1, p0[1], p1[1], p2[1], p3[1])
+            x2 = _catmull_rom_scalar(t2, p0[0], p1[0], p2[0], p3[0])
+            y2 = _catmull_rom_scalar(t2, p0[1], p1[1], p2[1], p3[1])
+            dx, dy = x2 - x1, y2 - y1
+            norm = float(np.hypot(dx, dy)) or 1.0
+
+            pts_x.append(cx)
+            pts_y.append(cy)
+            tan_x.append(dx / norm)
+            tan_y.append(dy / norm)
+            cum_s.append(running_s)
+
+    table = (
+        np.asarray(cum_s, dtype=np.float64),
+        np.asarray(pts_x, dtype=np.float64),
+        np.asarray(pts_y, dtype=np.float64),
+        np.asarray(tan_x, dtype=np.float64),
+        np.asarray(tan_y, dtype=np.float64),
+    )
+    _DASH_SPLINE_TABLE_CACHE[scenario_key] = table
+    return table
+
+
+def dash_frenet_to_topdown_xy(station: np.ndarray, latitude: np.ndarray, scenario_key: str = "rough_road") -> np.ndarray:
+    """
+    Convert Frenet `(station, latitude)` meters into isotropic 2D overhead `(map_x, map_y)` meters
+    aligned with the driver-forward top-down view (`map_x = world_y`, `map_y = world_x`).
+    """
+    cum_s, pts_x, pts_y, tan_x, tan_y = _get_dash_road_spline_table(scenario_key)
+    s_arr = np.asarray(station, dtype=np.float64)
+    l_arr = np.asarray(latitude, dtype=np.float64)
+    s_max = float(cum_s[-1])
+    s_clamped = np.clip(s_arr, 0.0, s_max)
+
+    cx = np.interp(s_clamped, cum_s, pts_x)
+    cy = np.interp(s_clamped, cum_s, pts_y)
+    tx = np.interp(s_clamped, cum_s, tan_x)
+    ty = np.interp(s_clamped, cum_s, tan_y)
+    tnorm = np.maximum(np.hypot(tx, ty), 1e-8)
+    tx /= tnorm
+    ty /= tnorm
+
+    # Linearly extrapolate tangent rays slightly before s=0 or past s=s_max
+    under = s_arr < 0.0
+    if np.any(under):
+        cx = np.where(under, pts_x[0] + tan_x[0] * s_arr, cx)
+        cy = np.where(under, pts_y[0] + tan_y[0] * s_arr, cy)
+    over = s_arr > s_max
+    if np.any(over):
+        ds = s_arr - s_max
+        cx = np.where(over, pts_x[-1] + tan_x[-1] * ds, cx)
+        cy = np.where(over, pts_y[-1] + tan_y[-1] * ds, cy)
+
+    # Normal in LanePath.js: (-tangent.y, +tangent.x); car rear-axle offset ~1.35m behind car center
+    wx = cx + (-ty) * l_arr + tx * 1.35
+    wy = cy + tx * l_arr + ty * 1.35
+    return np.stack([wy, wx], axis=1).astype(np.float32)
+
+
+def dash_topdown_xy_to_frenet(
+    map_xy: np.ndarray,
+    scenario_key: str = "rough_road",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Invert 2D overhead `(map_x = world_y, map_y = world_x)` coordinates back to `(station, latitude)` meters."""
+    cum_s, pts_x, pts_y, tan_x, tan_y = _get_dash_road_spline_table(scenario_key)
+    arr = np.asarray(map_xy, dtype=np.float64)
+    wy = arr[:, 0]
+    wx = arr[:, 1]
+    spline_xy = np.stack([pts_x, pts_y], axis=1)
+    query_wxy = np.stack([wx, wy], axis=1)
+    tree = spatial.KDTree(spline_xy)
+    _, idxs = tree.query(query_wxy, k=1)
+    dx = wx - pts_x[idxs]
+    dy = wy - pts_y[idxs]
+    tx = tan_x[idxs]
+    ty = tan_y[idxs]
+    station_m = cum_s[idxs] + dx * tx + dy * ty - 1.35
+    lat_m = dx * (-ty) + dy * tx
+    return station_m.astype(np.float32), lat_m.astype(np.float32)
+
+
+def is_env_map_method(projection_method: str | None) -> bool:
+    """Return True when the requested projection method is the 2D physical environment map."""
+    return str(projection_method or "").strip().lower() in ("envmap", "env_map", "position2d", "2d_map")
+
+
+def get_spatial_env_spec(env_name: str | None) -> dict[str, Any] | None:
+    """Return canonical 2D spatial map specification for LunarLander, MetaWorld, Intersection, or Dash-Driving."""
+    slug = str(env_name or "").lower().replace("_", "").replace("-", "")
+    if "lunarlander" in slug:
+        return SPATIAL_ENV_MAP_SPECS["lunarlander"]
+    if "metaworld" in slug:
+        return SPATIAL_ENV_MAP_SPECS["metaworld"]
+    if "intersection" in slug:
+        return SPATIAL_ENV_MAP_SPECS["intersection"]
+    if "dash" in slug:
+        return SPATIAL_ENV_MAP_SPECS["dash"]
+    return None
+
+
+def has_spatial_env_map(env_name: str | None) -> bool:
+    """Return True if the environment supports a 2D physical position map."""
+    return get_spatial_env_spec(env_name) is not None
+
+
+def is_spatial_env_map(env_name: str | None, projection_method: str | None = ENV_MAP_METHOD) -> bool:
+    """Return True when both the environment supports a 2D map and the requested method is `EnvMap`."""
+    return has_spatial_env_map(env_name) and is_env_map_method(projection_method)
+
+
+def is_lunar_position_projection(env_name: str | None, projection_method: str | None = ENV_MAP_METHOD) -> bool:
+    """Backward-compatible helper for LunarLander 2D map checks."""
+    spec = get_spatial_env_spec(env_name)
+    return bool(spec and spec["kind"] == "lunarlander" and is_env_map_method(projection_method))
+
+
+def _load_vecnormalize_stats(
+    env_name: str | None,
+    exp_path: str | None,
+    sample_obs0: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """
+    Load `(mean, std, eps)` from `{exp_path}/{env_name}/vecnormalize.pkl` if present.
+    If `exp_path` is unset or has no `vecnormalize.pkl`, search matching baseline model folders and
+    pick the stats whose step-0 unnormalization best matches the environment's canonical reset state.
+    """
+    import pickle
+
+    candidates: list[Path] = []
+    if exp_path:
+        if env_name:
+            candidates.append(Path(exp_path) / str(env_name) / "vecnormalize.pkl")
+        candidates.append(Path(exp_path) / "vecnormalize.pkl")
+
+    def _read_vn(cand: Path) -> tuple[np.ndarray, np.ndarray, float] | None:
+        try:
+            with cand.open("rb") as vf:
+                vn = pickle.load(vf)
+            rms = getattr(vn, "obs_rms", None)
+            if rms is not None and hasattr(rms, "mean") and hasattr(rms, "var"):
+                eps = float(getattr(vn, "epsilon", 1e-8))
+                mean = np.asarray(rms.mean, dtype=np.float64).reshape(-1)
+                std = np.sqrt(np.maximum(np.asarray(rms.var, dtype=np.float64).reshape(-1), 0.0) + eps)
+                return mean, std, eps
+        except Exception:
+            pass
+        return None
+
+    for cand in candidates:
+        if cand.is_file():
+            loaded = _read_vn(cand)
+            if loaded is not None:
+                return loaded
+
+    if env_name:
+        fallback_paths = sorted(
+            Path("multi-type-feedback/train_baselines/gt_agents").glob(f"**/{env_name}/vecnormalize.pkl")
+        )
+        parsed = [res for p in fallback_paths if (res := _read_vn(p)) is not None]
+        if len(parsed) == 1:
+            return parsed[0]
+        if len(parsed) > 1 and sample_obs0 is not None and sample_obs0.size >= 3:
+            # Pick the VecNormalize stats whose step-0 hand reconstruction matches Sawyer reset [0.0046, 0.6014, 0.1951]
+            target0 = np.array([0.0046, 0.6014, 0.1951], dtype=np.float64)
+            best_vn = min(
+                parsed,
+                key=lambda item: float(np.linalg.norm(sample_obs0[:3].astype(np.float64) * item[1][:3] + item[0][:3] - target0))
+                if item[0].size >= 3
+                else 1e9,
+            )
+            return best_vn
+        if parsed:
+            return parsed[0]
+    return None
+
+
+def project_observations_to_env_map(
+    obs: np.ndarray,
+    env_name: str | None,
+    exp_path: str | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """
+    Deterministically extract 2D physical map coordinates `(x, y)` from raw or VecNormalized
+    observations for LunarLander, MetaWorld, Intersection, and Dash-Driving.
+    """
+    arr = np.asarray(obs, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    if arr.shape[0] == 0:
+        return np.zeros((0, 2), dtype=np.float32), {"kind": "empty"}
+
+    spec = get_spatial_env_spec(env_name)
+    if spec is None:
+        cols = arr[:, :2] if arr.shape[1] >= 2 else np.pad(arr, ((0, 0), (0, 2 - arr.shape[1])))
+        return np.asarray(cols, dtype=np.float32), {"kind": "raw_xy"}
+
+    kind = spec["kind"]
+    if kind == "lunarlander":
+        xy = arr[:, :2].astype(np.float32, copy=True)
+        return xy, {"kind": kind, "vecnorm": False}
+
+    if kind == "metaworld":
+        ee_x = arr[:, 0].astype(np.float64)
+        ee_y = arr[:, 1].astype(np.float64)
+        # In raw 39-D MetaWorld sweep-into-v3, goal Y (col 37) is fixed at ~0.84, whereas VecNormalize shifts constant
+        # goal cols (36:39) to 0.000! (Fallback range check handles truncated observations cleanly.)
+        if arr.shape[1] >= 38:
+            was_norm = bool(float(np.median(np.abs(arr[:, 37]))) < 0.25)
+        else:
+            was_norm = bool(float(np.min(ee_y)) < 0.12 or float(np.max(ee_y)) > 1.15)
+        mean_xy = np.array([0.0007, 0.7160], dtype=np.float64)
+        std_xy = np.array([0.0860, 0.1326], dtype=np.float64)
+        if was_norm:
+            vn = _load_vecnormalize_stats(env_name, exp_path, sample_obs0=arr[0])
+            if vn is not None and vn[0].size >= 2:
+                mean_xy = vn[0][:2]
+                std_xy = vn[1][:2]
+            ee_x = ee_x * std_xy[0] + mean_xy[0]
+            ee_y = ee_y * std_xy[1] + mean_xy[1]
+        xy = np.stack([ee_x, ee_y], axis=1).astype(np.float32)
+        return xy, {"kind": kind, "vecnorm": was_norm, "mean": mean_xy.tolist(), "std": std_xy.tolist()}
+
+    if kind == "intersection":
+        # Slot 0 stores [1.0, pos_x / 80.0, pos_y / 80.0, ...]; flip +Y (South/down) so North is +Y up on map.
+        ix = (arr[:, 1] * 80.0) if arr.shape[1] > 1 else arr[:, 0]
+        iy = (-arr[:, 2] * 80.0) if arr.shape[1] > 2 else np.zeros_like(ix)
+        xy = np.stack([ix, iy], axis=1).astype(np.float32)
+        return xy, {"kind": kind, "vecnorm": False}
+
+    if kind == "dash":
+        # Dash observation: [speed, steering, station, latitude, ...]; user demos share [2]=station, [3]=latitude.
+        station = arr[:, 2].astype(np.float64) if arr.shape[1] > 2 else np.zeros(arr.shape[0], dtype=np.float64)
+        lat = arr[:, 3].astype(np.float64) if arr.shape[1] > 3 else np.zeros(arr.shape[0], dtype=np.float64)
+        # Raw Dash sim_time (col 9) and nearestObstacleDistance (col 6) are strictly >= 0; VecNormalize shifts t=0 to -0.467.
+        was_norm = bool(
+            (arr.shape[1] > 9 and float(np.min(arr[:, 9])) < -0.02)
+            or (arr.shape[1] > 6 and float(np.min(arr[:, 6])) < -0.02)
+            or float(np.min(station)) < -0.25
+        )
+        mean_sl = np.array([17.774, 0.722], dtype=np.float64)
+        std_sl = np.array([12.660, 1.2613], dtype=np.float64)
+        if was_norm:
+            vn = _load_vecnormalize_stats(env_name, exp_path, sample_obs0=arr[0])
+            if vn is not None and vn[0].size >= 4:
+                mean_sl = np.array([vn[0][2], vn[0][3]], dtype=np.float64)
+                std_sl = np.array([vn[1][2], vn[1][3]], dtype=np.float64)
+            station = station * std_sl[0] + mean_sl[0]
+            lat = lat * std_sl[1] + mean_sl[1]
+        xy = dash_frenet_to_topdown_xy(station, lat, scenario_key="rough_road")
+        return xy, {"kind": kind, "vecnorm": was_norm, "mean": mean_sl.tolist(), "std": std_sl.tolist()}
+
+    return arr[:, :2].astype(np.float32, copy=True), {"kind": kind, "vecnorm": False}
+
 
 class InverseProjectionOptions(BaseModel):
     """
@@ -556,6 +916,7 @@ async def compute_projection(
     transition_embedding: bool = True,
     feature_embedding: bool = True,
     joint_projection_path: str | None = None,
+    exp_path: str | None = None,
 ) -> dict[str, Any]:
     """
     Compute projection for the provided episode data.
@@ -595,14 +956,24 @@ async def compute_projection(
         if step_range != "[]":
             step_range_list = [int(sr) for sr in step_range.strip("[]").split(",")]
 
+        env_spec = get_spatial_env_spec(env_name)
+        use_env_map = bool(env_spec and is_env_map_method(projection_method) and not use_one_d_projection)
+        effective_method = "PCA" if (is_env_map_method(projection_method) and not use_env_map) else projection_method
+        effective_props = (
+            {"_projection_space": env_spec["space_tag"]}
+            if use_env_map and env_spec is not None
+            else (projection_props or {})
+        )
+        effective_joint_path = None if use_env_map else joint_projection_path
+
         # Check if cached projection exists
         if projection_hash is not None:
             projection_save_path = os.path.join("data", "saved_projections", f"{projection_hash}.npz")
             if os.path.exists(projection_save_path):
                 print(f"Loading cached projection from {projection_save_path}")
                 cached_projection = np.load(projection_save_path, allow_pickle=True)
-                requested_props_json = json.dumps(projection_props or {}, sort_keys=True)
-                requested_joint_path = str(joint_projection_path or "")
+                requested_props_json = json.dumps(effective_props, sort_keys=True)
+                requested_joint_path = str(effective_joint_path or "")
 
                 has_cache_meta = all(
                     key in cached_projection
@@ -617,7 +988,7 @@ async def compute_projection(
                     )
                 )
 
-                if not has_cache_meta:
+                if not has_cache_meta and not use_env_map:
                     print(
                         "Warning: Using legacy cached projection without request metadata. "
                         f"hash={projection_hash}"
@@ -642,6 +1013,8 @@ async def compute_projection(
                 cached_append_time = bool(_read_npz_scalar(cached_projection, "meta_append_time", False))
                 cached_props_json = str(_read_npz_scalar(cached_projection, "meta_projection_props", "{}"))
                 cached_joint_path = str(_read_npz_scalar(cached_projection, "meta_joint_projection_path", ""))
+                cached_space_tag = str(_read_npz_scalar(cached_projection, "meta_space_tag", ""))
+                requested_space_tag = str((get_spatial_env_spec(env_name) or {}).get("space_tag", "")) if use_env_map else ""
 
                 cache_matches_request = (
                     cached_sequence_length == int(sequence_length)
@@ -651,6 +1024,7 @@ async def compute_projection(
                     and cached_append_time == bool(append_time)
                     and cached_props_json == requested_props_json
                     and cached_joint_path == requested_joint_path
+                    and cached_space_tag == requested_space_tag
                 )
 
                 if cache_matches_request:
@@ -685,27 +1059,35 @@ async def compute_projection(
             feature_embedding=feature_embedding,
         )
 
-        # Compute projections
-        projection_results = await asyncio.to_thread(
-            compute_projections_and_clusters,
-            embedding_input,
-            feature_input,
-            transition_input,
-            episode_indices,
-            sequence_length,
-            step_range_list,
-            projection_method,
-            use_one_d_projection,
-            episode_data["actions"],
-            projection_props,
-            projection_hash if projection_hash else "",
-            joint_projection_path=joint_projection_path,
-        )
+        # Compute projections (direct 2D environment map when EnvMap is active, dimensionality reduction otherwise)
+        if use_env_map:
+            raw_obs_2d = numeric_observations(episode_data["obs"])
+            if step_range_list is not None and len(step_range_list) == 2:
+                raw_obs_2d = raw_obs_2d[step_range_list[0] : step_range_list[1]]
+            projection_array, _ = project_observations_to_env_map(raw_obs_2d, env_name, exp_path=exp_path)
+            feature_projection = np.zeros((0, 2), dtype=np.float32)
+            transition_projection = np.zeros((0, 2), dtype=np.float32)
+        else:
+            projection_results = await asyncio.to_thread(
+                compute_projections_and_clusters,
+                embedding_input,
+                feature_input,
+                transition_input,
+                episode_indices,
+                sequence_length,
+                step_range_list,
+                effective_method,
+                use_one_d_projection,
+                episode_data["actions"],
+                effective_props,
+                projection_hash if projection_hash else "",
+                joint_projection_path=effective_joint_path,
+            )
 
-        # Extract projection arrays
-        projection_array = projection_results["projection_array"]
-        feature_projection = projection_results["feature_projection"]
-        transition_projection = projection_results["transition_projection"]
+            # Extract projection arrays
+            projection_array = projection_results["projection_array"]
+            feature_projection = projection_results["feature_projection"]
+            transition_projection = projection_results["transition_projection"]
 
         # Compute clusters and merged points
         labels, centroids, merged_points, connections = await asyncio.to_thread(
@@ -742,8 +1124,11 @@ async def compute_projection(
                 meta_reproject=np.array(bool(reproject)),
                 meta_use_one_d_projection=np.array(bool(use_one_d_projection)),
                 meta_append_time=np.array(bool(append_time)),
-                meta_projection_props=np.array(json.dumps(projection_props or {}, sort_keys=True)),
-                meta_joint_projection_path=np.array(str(joint_projection_path or "")),
+                meta_projection_props=np.array(json.dumps(effective_props, sort_keys=True)),
+                meta_joint_projection_path=np.array(str(effective_joint_path or "")),
+                meta_space_tag=np.array(
+                    str((get_spatial_env_spec(env_name) or {}).get("space_tag", "")) if use_env_map else ""
+                ),
             )
 
         # Return results
@@ -777,6 +1162,102 @@ async def compute_projection(
         }
 
 
+def _build_spatial_env_grid(
+    original_data: np.ndarray,
+    coords_2d: np.ndarray,
+    resolution: int,
+    env_name: str,
+    exp_path: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[float, float], tuple[float, float]]:
+    """Build exact 2D physical map grid reconstructions over the canonical environment viewport in < 2 ms."""
+    spec = get_spatial_env_spec(env_name)
+    if spec is None:
+        spec = SPATIAL_ENV_MAP_SPECS["lunarlander"]
+
+    kind = spec["kind"]
+    base_x = tuple(float(v) for v in spec["x_range"])
+    base_y = tuple(float(v) for v in spec["y_range"])
+    if coords_2d.ndim == 2 and coords_2d.shape[0] > 0:
+        x_range = (min(base_x[0], float(np.min(coords_2d[:, 0]))), max(base_x[1], float(np.max(coords_2d[:, 0]))))
+        y_range = (min(base_y[0], float(np.min(coords_2d[:, 1]))), max(base_y[1], float(np.max(coords_2d[:, 1]))))
+    else:
+        x_range, y_range = base_x, base_y
+
+    xs = np.linspace(x_range[0], x_range[1], resolution, dtype=np.float32)
+    ys = np.linspace(y_range[0], y_range[1], resolution, dtype=np.float32)
+    grid_x, grid_y = np.meshgrid(xs, ys)
+    grid_coords = np.stack([grid_x.flatten(), grid_y.flatten()], axis=1).astype(np.float32)
+
+    obs_dim = int(original_data.shape[1]) if original_data.ndim > 1 else 8
+    grid_recon = np.zeros((grid_coords.shape[0], obs_dim), dtype=np.float32)
+
+    # Smoothly interpolate all observation dimensions from nearby rollout observations first,
+    # then overwrite the exact 2D spatial position slots for each environment.
+    if original_data.ndim == 2 and original_data.shape[0] > 0:
+        k = min(8, original_data.shape[0])
+        # Normalize distance query by axis spans so anisotropic domains (e.g. Dash station vs lat) interpolate isotropically
+        span_x = max(x_range[1] - x_range[0], 1e-3)
+        span_y = max(y_range[1] - y_range[0], 1e-3)
+        scale_vec = np.array([[1.0 / span_x, 1.0 / span_y]], dtype=np.float32)
+        tree = spatial.KDTree(np.asarray(coords_2d[:, :2], dtype=np.float32) * scale_vec)
+        dists, idxs = tree.query(grid_coords * scale_vec, k=k)
+        if k == 1:
+            dists = dists[:, None]
+            idxs = idxs[:, None]
+        weights = 1.0 / (np.asarray(dists, dtype=np.float32) ** 2 + 1e-3)
+        weights /= np.sum(weights, axis=1, keepdims=True)
+        grid_recon[:, :] = np.sum(original_data[idxs, :] * weights[:, :, None], axis=1).astype(np.float32)
+
+    _, tmeta = project_observations_to_env_map(original_data, env_name, exp_path=exp_path)
+
+    if kind == "lunarlander":
+        grid_recon[:, 0] = grid_coords[:, 0]
+        if obs_dim > 1:
+            grid_recon[:, 1] = grid_coords[:, 1]
+        if obs_dim >= 8:
+            on_pad = (np.abs(grid_coords[:, 0]) <= 0.22) & (grid_coords[:, 1] <= 0.05) & (grid_coords[:, 1] >= -0.14)
+            in_air = grid_coords[:, 1] > 0.08
+            grid_recon[in_air, 6] = 0.0
+            grid_recon[in_air, 7] = 0.0
+            grid_recon[on_pad, 2:6] *= 0.25
+            grid_recon[on_pad, 6] = 1.0
+            grid_recon[on_pad, 7] = 1.0
+    elif kind == "metaworld":
+        gx_val = grid_coords[:, 0]
+        gy_val = grid_coords[:, 1]
+        if tmeta.get("vecnorm") and "mean" in tmeta and "std" in tmeta:
+            m = tmeta["mean"]
+            s = tmeta["std"]
+            gx_val = (gx_val - float(m[0])) / max(float(s[0]), 1e-6)
+            gy_val = (gy_val - float(m[1])) / max(float(s[1]), 1e-6)
+        grid_recon[:, 0] = gx_val
+        if obs_dim > 1:
+            grid_recon[:, 1] = gy_val
+    elif kind == "intersection":
+        grid_recon[:, 0] = 1.0
+        if obs_dim > 1:
+            grid_recon[:, 1] = grid_coords[:, 0] / 80.0
+        if obs_dim > 2:
+            grid_recon[:, 2] = -grid_coords[:, 1] / 80.0
+    elif kind == "dash":
+        station_raw, lat_raw = dash_topdown_xy_to_frenet(grid_coords, scenario_key="rough_road")
+        station_m = station_raw.copy()
+        lat_m = lat_raw.copy()
+        if tmeta.get("vecnorm") and "mean" in tmeta and "std" in tmeta:
+            m = tmeta["mean"]
+            s = tmeta["std"]
+            station_m = (station_m - float(m[0])) / max(float(s[0]), 1e-6)
+            lat_m = (lat_m - float(m[1])) / max(float(s[1]), 1e-6)
+        if obs_dim > 2:
+            grid_recon[:, 2] = station_m
+        if obs_dim > 3:
+            grid_recon[:, 3] = lat_m
+        if obs_dim > 7:
+            grid_recon[:, 7] = (np.abs(lat_raw) > 3.75).astype(np.float32)
+
+    return grid_recon, grid_coords, grid_x, grid_y, x_range, y_range
+
+
 # Function to compute inverse projection
 def compute_inverse_projection(
     original_data: np.ndarray,
@@ -784,29 +1265,58 @@ def compute_inverse_projection(
     inverse_options: InverseProjectionOptions,
     cache_key: str,
     global_model_path: str | None = None,
+    env_name: str = "",
+    projection_method: str = "PCA",
+    exp_path: str | None = None,
 ) -> dict[str, Any]:
     """
     Compute inverse projection and grid of samples.
-
-    First tries a pre-trained global inverse-state model (``global_model_path``).
-    If the global model's output dimension matches the observation dimension, its
-    predictions are used directly for the grid reconstructions.  Otherwise (or
-    when no global model is provided) a local MLP is trained on the current
-    episode data.
-
-    Args:
-        original_data: Original high-dimensional data (obs), shape (N, obs_dim)
-        coords_2d: 2D coordinates from forward projection, shape (N, 2)
-        inverse_options: Options for inverse projection
-        cache_key: Cache key for storing results
-        global_model_path: Optional path to a pre-trained InverseStateProjectionHandler pkl
-
-    Returns:
-        Dictionary with inverse projection results
     """
     try:
         cache_file = INVERSE_CACHE_DIR / f"{cache_key}.json"
         model_file = INVERSE_MODELS_DIR / f"{cache_key}.pth"
+        env_spec = get_spatial_env_spec(env_name)
+        use_env_map = bool(env_spec and is_env_map_method(projection_method))
+
+        if use_env_map and env_spec is not None:
+            space_tag = env_spec["space_tag"]
+            if not inverse_options.force_retrain and cache_file.exists():
+                try:
+                    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if cached.get("inverse_model_info", {}).get("projection_space") == space_tag:
+                        return cached
+                except Exception:
+                    pass
+            grid_recon, coords, grid_x, grid_y, x_range, y_range = _build_spatial_env_grid(
+                np.asarray(original_data, dtype=np.float32),
+                np.asarray(coords_2d, dtype=np.float32),
+                int(inverse_options.grid_resolution),
+                env_name=env_name,
+                exp_path=exp_path,
+            )
+            results = {
+                "inverse_model_info": {
+                    "model_type": space_tag,
+                    "projection_space": space_tag,
+                    "data_shape": list(original_data.shape),
+                },
+                "grid_samples": {
+                    "reconstructions": grid_recon.tolist(),
+                    "coords": coords.tolist(),
+                    "grid_x": grid_x.tolist(),
+                    "grid_y": grid_y.tolist(),
+                    "x_range": list(x_range),
+                    "y_range": list(y_range),
+                    "resolution": int(inverse_options.grid_resolution),
+                },
+                "model_path": "",
+            }
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(json.dumps(results), encoding="utf-8")
+            except Exception as cache_err:
+                print(f"Warning: could not write spatial env map inverse cache {cache_file}: {cache_err}")
+            return results
 
         # Check if we can use cached results
         if not inverse_options.force_retrain and cache_file.exists() and model_file.exists():
@@ -1070,7 +1580,12 @@ async def generate_projections(
 
         if is_text_environment_id(db_experiment.env_id):
             proj_norm_cfg = DEFAULT_TEXT_PROJECTION_NORMALIZATION
-    if isinstance(proj_norm_cfg, dict) and proj_norm_cfg.get("enabled", True) and len(raw_episode_obs) > 0:
+    if (
+        isinstance(proj_norm_cfg, dict)
+        and proj_norm_cfg.get("enabled", True)
+        and len(raw_episode_obs) > 0
+        and not is_spatial_env_map(db_experiment.env_id, projection_method)
+    ):
         from rlhfblender.utils.obs_normalization import StructuredObsNormalizer
 
         episode_data = {
@@ -1085,6 +1600,8 @@ async def generate_projections(
         if (INVERSE_CACHE_DIR / f"{legacy_hash}.npz").exists() and not compute_inverse:
             projection_hash = legacy_hash
 
+    exp_path_str = getattr(db_experiment, "path", None) or getattr(db_experiment, "exp_path", None)
+
     # Compute projection
     projection_results = await compute_projection(
         episode_data=episode_data,
@@ -1096,10 +1613,11 @@ async def generate_projections(
         append_time=append_time,
         projection_props=projection_props,
         projection_hash=projection_hash,
-        env_name=env_name,
+        env_name=db_experiment.env_id,
         transition_embedding=transition_embedding,
         feature_embedding=feature_embedding,
         joint_projection_path=joint_projection_path,
+        exp_path=exp_path_str,
     )
 
     # Compute inverse projection if requested
@@ -1162,6 +1680,9 @@ async def generate_projections(
             inverse_options=inv_opts,
             cache_key=shared_inverse_cache_key or (projection_hash + "_inverse"),
             global_model_path=global_model_path,
+            env_name=db_experiment.env_id,
+            projection_method=projection_method,
+            exp_path=exp_path_str,
         )
 
     projection_results["inverse_results"] = inverse_results

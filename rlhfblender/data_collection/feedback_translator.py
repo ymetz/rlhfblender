@@ -80,11 +80,16 @@ class FeedbackTranslator:
                 "episode_num": -1,
             }
 
+        target_path = target_dict.get("path")
+        if not target_path and isinstance(reference, dict):
+            target_path = reference.get("path")
+
         base_kwargs = {
             "target_id": target_dict.get("target_id", ""),
             "origin": Origin[target_dict.get("origin", "offline")],
             "timestamp": target_dict.get("timestamp", -1),
             "data": target_dict.get("data", None),  # Store actual trajectory data
+            "path": target_path,
             **ref_kwargs,
         }
 

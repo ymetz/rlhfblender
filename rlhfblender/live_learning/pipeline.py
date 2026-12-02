@@ -442,6 +442,191 @@ def _obs_rms_for(drlhf) -> dict | None:
     }
 
 
+def ensure_live_start_states(
+    env_name: str,
+    env_kwargs: dict[str, Any] | None,
+    exp_id: int | str,
+    seed: int | None = 42,
+    num_start_states: int = 4,
+    rollouts_per_start: int = 4,
+    data_root: str = "data",
+) -> list[dict[str, Any]]:
+    """
+    Ensure ``num_start_states`` shared initial states exist on disk for ``(env_name, exp_id)``
+    and write ``start_states_metadata.json`` so every round rolls out from identical, clearly
+    differentiated starting positions ``start_0 .. start_{K-1}``.
+    """
+    import math
+    import pickle
+
+    from multi_type_feedback.utils import TrainingUtils
+
+    from rlhfblender.utils.benchmark_paths import (
+        load_start_states_metadata,
+        resolve_initial_state_path,
+        save_start_states_metadata,
+    )
+    from rlhfblender.utils.data_generation import _build_start_specs_for_run
+
+    k_starts = max(1, int(num_start_states))
+    existing = load_start_states_metadata(env_name, exp_id, data_root=data_root)
+    if len(existing) == k_starts:
+        ready = []
+        all_files_ok = True
+        for item in existing:
+            sid = int(item.get("start_id", 0))
+            st_path = str(resolve_initial_state_path(env_name, exp_id, start_id=sid, data_root=data_root))
+            if not os.path.isfile(st_path):
+                all_files_ok = False
+                break
+            ready.append({**item, "state_path": st_path})
+        if all_files_ok:
+            return ready
+
+    is_lunar = "lunarlander" in str(env_name or "").lower().replace("_", "").replace("-", "")
+    base_seed = int(seed if seed is not None else 42)
+    env = TrainingUtils.setup_environment(env_name, base_seed, env_kwargs=dict(env_kwargs or {}))
+    specs_out: list[dict[str, Any]] = []
+    try:
+        if is_lunar:
+            # Generate one consistent lunar terrain for the session, then construct K visually distinct,
+            # physically natural upper-sky approach states sharing that exact terrain.
+            env.reset(seed=base_seed + 100)
+            saved_base = env.save_state()
+            base_state = dict(saved_base["state"] if isinstance(saved_base, dict) and "state" in saved_base else saved_base)
+            sky_polys = base_state.get("sky_polys") or []
+            helipad_y = float(base_state.get("helipad_y", 13.3333 / 4.0))
+            helipad_x1 = float(base_state.get("helipad_x1", 8.0))
+            helipad_x2 = float(base_state.get("helipad_x2", 12.0))
+
+            # Canonical approach presets in Box2D world meters (W=20m, H=13.33m)
+            presets_4 = [
+                ("Left Approach", 5.6, 11.4, +0.8, -1.5, -0.06),
+                ("Center-Left", 8.3, 12.1, -0.5, -1.8, +0.04),
+                ("Center-Right", 11.7, 12.1, +0.5, -1.8, -0.04),
+                ("Right Approach", 14.4, 11.4, -0.8, -1.5, +0.06),
+            ]
+            leg_away = 20.0 / 30.0
+            leg_down = 18.0 / 30.0
+
+            for sid in range(k_starts):
+                if k_starts == 4:
+                    subtitle, px, py, vx, vy, ang = presets_4[sid]
+                elif k_starts == 1:
+                    subtitle, px, py, vx, vy, ang = ("Center Approach", 10.0, 12.2, 0.0, -1.6, 0.0)
+                else:
+                    frac = sid / max(1, k_starts - 1)
+                    px = 5.6 + frac * (14.4 - 5.6)
+                    py = 11.3 + 0.8 * (1.0 - abs(2.0 * frac - 1.0))
+                    vx = (10.0 - px) * 0.16
+                    vy = -1.6
+                    ang = -0.05 * math.copysign(1.0, vx) if abs(vx) > 0.05 else 0.0
+                    subtitle = f"Approach {sid + 1}"
+
+                cos_a, sin_a = math.cos(ang), math.sin(ang)
+                legs = []
+                for i_sign in (-1, 1):
+                    lx_local = -i_sign * leg_away
+                    ly_local = -leg_down
+                    legs.append(
+                        {
+                            "position": (
+                                px + lx_local * cos_a - ly_local * sin_a,
+                                py + lx_local * sin_a + ly_local * cos_a,
+                            ),
+                            "angle": ang + i_sign * 0.05,
+                            "ground_contact": False,
+                        }
+                    )
+                st_dict = {
+                    **base_state,
+                    "lander": {
+                        "position": (px, py),
+                        "angle": ang,
+                        "linearVelocity": (vx, vy),
+                        "angularVelocity": 0.0,
+                    },
+                    "legs": legs,
+                    "prev_shaping": None,
+                }
+                obs_k = env.load_state({"state": st_dict, "observation": None})
+                full_saved = env.save_state(obs_k)
+                st_path = resolve_initial_state_path(env_name, exp_id, start_id=sid, data_root=data_root, for_write=True)
+                st_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(st_path, "wb") as sf:
+                    pickle.dump(full_saved, sf)
+
+                specs_out.append(
+                    {
+                        "start_id": sid,
+                        "short_label": f"Start {sid + 1}",
+                        "subtitle": subtitle,
+                        "label": f"Start {sid + 1}",
+                        "seed": base_seed + 100,
+                        "reset_options": None,
+                        "start_xy": [round(float(obs_k[0]), 4), round(float(obs_k[1]), 4)],
+                        "sky_polys": sky_polys,
+                        "helipad_y": helipad_y,
+                        "helipad_x1": helipad_x1,
+                        "helipad_x2": helipad_x2,
+                        "state_path": str(st_path),
+                    }
+                )
+        else:
+            from gymnasium.utils import seeding as gym_seeding
+
+            raw_specs = _build_start_specs_for_run({"num_start_states": k_starts}, env_name)
+            for spec in raw_specs:
+                sid = int(spec["start_id"])
+                s_seed = int(spec.get("seed", 100 + sid * 137))
+                r_opts = spec.get("reset_options")
+                try:
+                    env.unwrapped._np_random, _ = gym_seeding.np_random(s_seed)
+                    if r_opts:
+                        obs_k, _ = env.reset(seed=s_seed, options=dict(r_opts))
+                    else:
+                        obs_k, _ = env.reset(seed=s_seed)
+                except Exception:
+                    try:
+                        obs_k, _ = env.reset(seed=s_seed)
+                    except TypeError:
+                        obs_k, _ = env.reset()
+                full_saved = env.save_state(obs_k)
+                st_path = resolve_initial_state_path(env_name, exp_id, start_id=sid, data_root=data_root, for_write=True)
+                st_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(st_path, "wb") as sf:
+                    pickle.dump(full_saved, sf)
+                spec_entry = {**spec, "state_path": str(st_path)}
+                try:
+                    from rlhfblender.projections.generate_projections import (
+                        has_spatial_env_map,
+                        project_observations_to_env_map,
+                    )
+
+                    if has_spatial_env_map(env_name) and obs_k is not None:
+                        xy_arr, _ = project_observations_to_env_map(np.asarray(obs_k, dtype=np.float32), env_name)
+                        if xy_arr.shape[0] > 0:
+                            spec_entry["start_xy"] = [round(float(xy_arr[0, 0]), 4), round(float(xy_arr[0, 1]), 4)]
+                except Exception:
+                    pass
+                specs_out.append(spec_entry)
+    finally:
+        try:
+            env.close()
+        except Exception:
+            pass
+
+    meta_for_disk = [{k: v for k, v in item.items() if k != "state_path"} for item in specs_out]
+    save_start_states_metadata(
+        env_name=env_name,
+        benchmark_id=exp_id,
+        start_states=meta_for_disk,
+        rollouts_per_start=rollouts_per_start,
+        data_root=data_root,
+    )
+    return specs_out
+
+
 def collect_live_episodes(
     drlhf,
     policy_path: str | None,
@@ -451,30 +636,57 @@ def collect_live_episodes(
     reset_seed_base: int,
     n_workers: int,
     progress: dict[str, Any] | None = None,
+    start_specs: list[dict[str, Any]] | None = None,
+    exp_id: int | str | None = None,
+    checkpoint_step: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect ``n_trajectories`` episodes in parallel and write their display data."""
-    clear_output_dirs(output_name)
-
+    """Collect ``n_trajectories`` episodes in parallel (grouped by ``start_specs`` if given) and write their display data."""
     n_workers = max(1, min(n_workers, n_trajectories))
-    chunks = [list(range(i, n_trajectories, n_workers)) for i in range(n_workers)]
-    base_task = {
+    common_fields = {
         "env_name": drlhf.env_name,
         "env_kwargs": dict(drlhf.env_kwargs or {}),
         "env_seed": drlhf.seed,
         "algorithm": str(drlhf.algorithm),
         "policy_path": policy_path,
         "segment_length": int(segment_length),
-        "output_name": output_name,
         "obs_rms": _obs_rms_for(drlhf),
         # Special case for the MetaWorld renderer, which produces upside-down frames.
         "rotate_renders": "metaworld" in drlhf.env_name.lower(),
         "render": True,
     }
-    tasks = [
-        {**base_task, "episode_indices": chunk, "reset_seed": int(reset_seed_base) + worker_idx}
-        for worker_idx, chunk in enumerate(chunks)
-        if chunk
-    ]
+
+    tasks: list[dict[str, Any]] = []
+    if start_specs and exp_id is not None and checkpoint_step is not None:
+        k_starts = len(start_specs)
+        base_per_start = n_trajectories // k_starts
+        rem = n_trajectories % k_starts
+        for idx, spec in enumerate(start_specs):
+            sid = int(spec.get("start_id", idx))
+            count_s = base_per_start + (1 if idx < rem else 0)
+            if count_s <= 0:
+                continue
+            out_s = output_name_for(drlhf.env_name, exp_id, checkpoint_step, start_id=sid)
+            clear_output_dirs(out_s)
+            tasks.append(
+                {
+                    **common_fields,
+                    "output_name": out_s,
+                    "start_id": sid,
+                    "episode_indices": list(range(count_s)),
+                    "reset_seed": int(reset_seed_base) + sid * 131,
+                    "fixed_env_seed": spec.get("seed"),
+                    "initial_state_path": spec.get("state_path"),
+                    "reset_options": spec.get("reset_options"),
+                }
+            )
+    else:
+        clear_output_dirs(output_name)
+        chunks = [list(range(i, n_trajectories, n_workers)) for i in range(n_workers)]
+        tasks = [
+            {**common_fields, "output_name": output_name, "episode_indices": chunk, "reset_seed": int(reset_seed_base) + worker_idx}
+            for worker_idx, chunk in enumerate(chunks)
+            if chunk
+        ]
 
     results: list[dict[str, Any]] = []
     try:
@@ -491,7 +703,7 @@ def collect_live_episodes(
         for task in tasks:
             results.extend(rollout_worker.collect_episodes(task))
 
-    results.sort(key=lambda item: item["episode_idx"])
+    results.sort(key=lambda item: (int(item.get("start_id", 0)), int(item["episode_idx"])))
     return results
 
 
@@ -509,13 +721,14 @@ def write_uncertainties(drlhf, episodes: list[dict[str, Any]], output_name: str,
     all_actions = np.concatenate([np.asarray(ep["actions"]).reshape(len(ep["actions"]), -1) for ep in episodes], axis=0)
     uncertainties = drlhf.compute_step_uncertainties_batched(all_obs, all_actions)
 
-    out_dir = os.path.join(data_root, "uncertainty", output_name)
-    os.makedirs(out_dir, exist_ok=True)
     episode_uncertainties = []
     offset = 0
     for ep, length in zip(episodes, lengths):
         values = uncertainties[offset : offset + length]
         offset += length
+        ep_out_name = ep.get("output_name") or output_name
+        out_dir = os.path.join(data_root, "uncertainty", ep_out_name)
+        os.makedirs(out_dir, exist_ok=True)
         np.save(os.path.join(out_dir, f"uncertainty_{ep['episode_idx']}.npy"), values)
         episode_uncertainties.append(float(np.mean(values)) if length else 0.0)
 

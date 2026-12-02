@@ -361,17 +361,55 @@ async def health():
     return {"message": "OK"}
 
 
+BUILTIN_ACTIVE_LEARNING_UI_CONFIG = {
+    "id": "active_learning",
+    "name": "Active Learning",
+    "description": "Projection-based visual interactive feedback interface with multi-type feedback.",
+    "interfaceMode": "active-learning",
+    "uiComponents": {
+        "progressBar": True,
+        "interactiveEpisodeSelect": True,
+        "episodePreview": True,
+        "episodeItem": True,
+        "episodeItemVideo": True,
+        "horizontalRanking": True,
+        "bestOfK": True,
+        "showProposedFeedback": True,
+        "uncertaintyLine": True,
+        "actionLabels": True,
+    },
+    "feedbackComponents": {
+        "rating": True,
+        "ranking": False,
+        "comparison": True,
+        "demonstration": True,
+        "correction": True,
+        "clusterRating": True,
+        "featureSelection": False,
+        "text": False,
+    },
+    "max_ranking_elements": 2,
+    "customInput": "",
+    "created_at": "2026-12-01 00:00:00",
+}
+
+
 @app.get("/ui_configs", tags=["UI"])
 async def ui_configs():
-    # Return list of JSONs with UI configs from configs/ui_configs directory
+    # Return list of JSONs with UI configs from configs/ui_configs directory, with Active Learning pinned first
     ui_confs = []
+    os.makedirs("configs/ui_configs", exist_ok=True)
     for filename in os.listdir("configs/ui_configs"):
         if filename.endswith(".json"):
             with open(os.path.join("configs", "ui_configs", filename)) as f:
                 ui_confs.append(json.load(f))
-    ui_confs.sort(key=lambda x: datetime.strptime(x["created_at"], "%Y-%m-%d %H:%M:%S"), reverse=True)
-    # Check if there
-    return ui_confs
+    ui_confs.sort(
+        key=lambda x: datetime.strptime(x.get("created_at", "2025-01-01 00:00:00"), "%Y-%m-%d %H:%M:%S"),
+        reverse=True,
+    )
+    active_cfg = next((c for c in ui_confs if c.get("id") == "active_learning"), None)
+    others = [c for c in ui_confs if c.get("id") != "active_learning"]
+    return [active_cfg or dict(BUILTIN_ACTIVE_LEARNING_UI_CONFIG), *others]
 
 
 @app.post("/save_ui_config", tags=["UI"])

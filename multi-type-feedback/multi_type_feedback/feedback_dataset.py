@@ -61,11 +61,110 @@ def discounted_sum_numpy(rewards, gamma):
     return np.sum(rewards * (gamma ** np.arange(len(rewards))))
 
 
+_RANDOM_SEGMENT_CACHE: Dict[Tuple[str, int], Dict] = {}
+
+
+def _get_or_generate_random_data(
+    env_name: str,
+    env,
+    segment_len: int,
+    reference_demos: List[List[Tuple]],
+    seed: int = 1234,
+) -> Dict:
+    """Load pre-sampled random segments if present on disk, or synthesize & cache random rollouts on the fly."""
+    sample_path = os.path.join("multi-type-feedback", "samples", f"random_{env_name}.pkl")
+    if env_name and os.path.isfile(sample_path):
+        with open(sample_path, "rb") as random_file:
+            return pickle.load(random_file)
+
+    cache_key = (str(env_name), int(segment_len))
+    if cache_key in _RANDOM_SEGMENT_CACHE:
+        return _RANDOM_SEGMENT_CACHE[cache_key]
+
+    segments: List[List[Tuple]] = []
+    created_env = False
+    work_env = env
+    if work_env is None and env_name:
+        try:
+            import gymnasium as gym
+
+            work_env = gym.make(env_name)
+            created_env = True
+        except Exception:
+            work_env = None
+
+    if work_env is not None:
+        try:
+            import gymnasium as gym
+
+            is_discrete = isinstance(work_env.action_space, gym.spaces.Discrete)
+            n_disc = work_env.action_space.n if is_discrete else 0
+            for ep_idx in range(24):
+                try:
+                    obs, _ = work_env.reset(seed=int(seed) + ep_idx * 37)
+                except TypeError:
+                    obs, _ = work_env.reset()
+                seg = []
+                for _ in range(max(1, segment_len)):
+                    raw_act = work_env.action_space.sample()
+                    next_obs, rew, term, trunc, _ = work_env.step(raw_act)
+                    if is_discrete:
+                        act_arr = np.zeros(n_disc, dtype=np.float32)
+                        act_arr[int(raw_act)] = 1.0
+                    else:
+                        act_arr = np.asarray(raw_act, dtype=np.float32).reshape(-1)
+                    seg.append((np.asarray(obs, dtype=np.float32), act_arr, float(rew)))
+                    obs = next_obs
+                    if term or trunc:
+                        break
+                if seg:
+                    segments.append(seg)
+        except Exception as exc:
+            print(f"Warning: On-the-fly random rollout generation failed for {env_name}: {exc}")
+        finally:
+            if created_env:
+                try:
+                    work_env.close()
+                except Exception:
+                    pass
+
+    # Fallback if no environment could be stepped: synthesize noisy segments matching demo shapes
+    if not segments and reference_demos:
+        rng = np.random.default_rng(seed)
+        all_obs = np.vstack([np.asarray(p[0], dtype=np.float32) for d in reference_demos for p in d])
+        all_act = np.vstack([np.asarray(p[1], dtype=np.float32).reshape(1, -1) for d in reference_demos for p in d])
+        obs_mean, obs_std = all_obs.mean(axis=0), np.maximum(all_obs.std(axis=0), 0.1)
+        act_min, act_max = np.minimum(all_act.min(axis=0), -1.0), np.maximum(all_act.max(axis=0), 1.0)
+        for _ in range(16):
+            seg = [
+                (
+                    rng.normal(obs_mean, obs_std).astype(np.float32),
+                    rng.uniform(act_min, act_max).astype(np.float32),
+                    0.0,
+                )
+                for _ in range(max(1, segment_len))
+            ]
+            segments.append(seg)
+
+    data = {"segments": segments}
+    if segments:
+        _RANDOM_SEGMENT_CACHE[cache_key] = data
+    return data
+
+
 def _chunk_sequence(sequence: List[Tuple], chunk_size: int) -> List[List[Tuple]]:
-    """Split a trajectory into chunks of at most chunk_size elements."""
+    """Split a trajectory into full chunks of chunk_size, anchored with the terminal window instead of a tiny remainder."""
     if not sequence or chunk_size <= 0:
         return [sequence] if sequence else []
-    return [sequence[i : i + chunk_size] for i in range(0, len(sequence), chunk_size)]
+    n = len(sequence)
+    if n <= chunk_size:
+        return [sequence]
+    chunks = [sequence[i : i + chunk_size] for i in range(0, n - chunk_size + 1, chunk_size)]
+    if n % chunk_size != 0:
+        # Anchor the final window to the end of the trajectory (e.g. touchdown / crash) so every chunk
+        # has full length `chunk_size` instead of a short remainder that biases summed segment rewards.
+        chunks.append(sequence[-chunk_size:])
+    return chunks
 
 
 def _expand_feedback_sequences(
@@ -128,16 +227,19 @@ def _expand_feedback_sequences(
             idx1, idx2, pref_value = pref_entry
             new_list_1 = index_mapping.get(idx1, [])
             new_list_2 = index_mapping.get(idx2, [])
-            pair_count = min(len(new_list_1), len(new_list_2))
-            if pair_count == 0:
+            if not new_list_1 or not new_list_2:
                 continue
+            pair_count = max(len(new_list_1), len(new_list_2))
             if len(new_list_1) != len(new_list_2):
                 print(
-                    f"Warning: Preference segments have mismatched lengths "
-                    f"(idx1={idx1}, idx2={idx2}); truncating to shortest."
+                    f"Info: Preference segments have different lengths "
+                    f"(idx1={idx1}: {len(new_list_1)} chunks, idx2={idx2}: {len(new_list_2)} chunks); "
+                    f"pairing tail chunks against terminal chunk."
                 )
             for offset in range(pair_count):
-                expanded_preferences.append([new_list_1[offset], new_list_2[offset], pref_value])
+                c1 = new_list_1[min(offset, len(new_list_1) - 1)]
+                c2 = new_list_2[min(offset, len(new_list_2) - 1)]
+                expanded_preferences.append([c1, c2, pref_value])
 
         data["segments"] = expanded_segments
         data["opt_gaps"] = expanded_opt_gaps
@@ -160,13 +262,19 @@ def _expand_feedback_sequences(
             ref, corr = correction[0], correction[1]
             ref_chunks = _chunk_sequence(ref, segment_len)
             corr_chunks = _chunk_sequence(corr, segment_len)
-            pair_count = min(len(ref_chunks), len(corr_chunks))
-            if pair_count == 0:
+            if not ref_chunks or not corr_chunks:
                 continue
+            pair_count = max(len(ref_chunks), len(corr_chunks))
             if len(ref_chunks) != len(corr_chunks):
-                print("Warning: Correction segments have different lengths; truncating to shortest.")
+                print(
+                    f"Info: Correction segments have different lengths "
+                    f"(ref={len(ref_chunks)} chunks, corr={len(corr_chunks)} chunks); "
+                    f"pairing tail chunks against terminal chunk."
+                )
             for offset in range(pair_count):
-                expanded_corrections.append([ref_chunks[offset], corr_chunks[offset]])
+                r_chunk = ref_chunks[min(offset, len(ref_chunks) - 1)]
+                c_chunk = corr_chunks[min(offset, len(corr_chunks) - 1)]
+                expanded_corrections.append([r_chunk, c_chunk])
         data["corrections"] = expanded_corrections
 
     return data
@@ -337,12 +445,39 @@ class FeedbackDataset(Dataset):
                 self.partition_ids = [0] * len(self.targets)
 
         elif feedback_type == "demonstrative":
-            with open(os.path.join("multi-type-feedback", "samples", f"random_{env_name}.pkl"), "rb") as random_file:
-                random_data = pickle.load(random_file)
+            random_data = _get_or_generate_random_data(
+                env_name=env_name,
+                env=env,
+                segment_len=segment_len,
+                reference_demos=feedback_data.get("demos", []),
+                seed=seed,
+            )
+            is_discrete_env = False
+            n_discrete_actions = 0
+            if env is not None:
+                import gymnasium as gym
+
+                if isinstance(env.action_space, gym.spaces.Discrete):
+                    is_discrete_env = True
+                    n_discrete_actions = int(env.action_space.n)
+
+            def _to_action_matrix(seg_steps) -> np.ndarray:
+                rows = []
+                for p in seg_steps:
+                    a = np.asarray(p[1], dtype=np.float32).reshape(-1)
+                    if is_discrete_env and a.size == 1 and n_discrete_actions > 1:
+                        oh = np.zeros(n_discrete_actions, dtype=np.float32)
+                        oh[int(np.clip(round(float(a[0])), 0, n_discrete_actions - 1))] = 1.0
+                        rows.append(oh)
+                    else:
+                        rows.append(a)
+                return np.vstack(rows)
 
             for demo in feedback_data["demos"]:
-                obs = np.vstack([p[0] for p in demo])
-                actions = np.vstack([p[1] for p in demo])
+                if not demo:
+                    continue
+                obs = np.vstack([np.asarray(p[0], dtype=np.float32) for p in demo])
+                actions = _to_action_matrix(demo)
 
                 if noise_level > 0.0:
                     # Calculate statistics across all data points, keeping the feature dimensions
@@ -399,11 +534,14 @@ class FeedbackDataset(Dataset):
                 original_len_demo = obs.size(0)
                 mask_demo = torch.ones(original_len_demo, 1)
 
-                # just use a random segment as the opposite
-                import random
-                rand_index = random.randrange(0, len(random_data["segments"]))
-                obs_rand = torch.vstack([torch.as_tensor(p[0]).float() for p in random_data["segments"][rand_index]])
-                actions_rand = torch.vstack([torch.as_tensor(p[1]).float() for p in random_data["segments"][rand_index]])
+                # Use a random segment as the negative counterpart
+                rand_segments = random_data.get("segments", [])
+                if not rand_segments:
+                    continue
+                rand_index = random.randrange(0, len(rand_segments))
+                rand_seg = rand_segments[rand_index][:segment_len]
+                obs_rand = torch.vstack([torch.as_tensor(p[0]).float() for p in rand_seg])
+                actions_rand = torch.as_tensor(_to_action_matrix(rand_seg)).float()
                 
                 # Create mask for random segment
                 original_len_rand = obs_rand.size(0)
@@ -430,19 +568,53 @@ class FeedbackDataset(Dataset):
             self.partition_ids = [0] * len(self.targets)
 
         elif feedback_type == "corrective":
-            rews_min, rews_max = np.min(
-                [e * -1 for e in feedback_data["opt_gaps"]]
-            ), np.max([e * -1 for e in feedback_data["opt_gaps"]])
-            rew_diff = np.abs(rews_max - rews_min)
-            gamma = discount_factors[env_name]
+            is_discrete_env = False
+            n_discrete_actions = 0
+            if env is not None:
+                import gymnasium as gym
+
+                if isinstance(env.action_space, gym.spaces.Discrete):
+                    is_discrete_env = True
+                    n_discrete_actions = int(env.action_space.n)
+
+            def _to_action_tensor(seg_steps) -> torch.Tensor:
+                rows = []
+                for p in seg_steps:
+                    a = np.asarray(p[1], dtype=np.float32).reshape(-1)
+                    if is_discrete_env and a.size == 1 and n_discrete_actions > 1:
+                        oh = np.zeros(n_discrete_actions, dtype=np.float32)
+                        oh[int(np.clip(round(float(a[0])), 0, n_discrete_actions - 1))] = 1.0
+                        rows.append(oh)
+                    else:
+                        rows.append(a)
+                return torch.as_tensor(np.vstack(rows)).float()
+
+            gamma = float(discount_factor)
+            opt_gaps = feedback_data.get("opt_gaps") or []
+            if noise_level > 0.0:
+                if opt_gaps:
+                    rews_min = float(np.min([-e for e in opt_gaps]))
+                    rews_max = float(np.max([-e for e in opt_gaps]))
+                else:
+                    ep_sums = [
+                        discounted_sum_numpy(np.array([p[2] for p in seg]), gamma)
+                        for comp in feedback_data.get("corrections", [])
+                        for seg in comp[:2]
+                        if seg
+                    ]
+                    rews_min = float(min(ep_sums)) if ep_sums else -100.0
+                    rews_max = float(max(ep_sums)) if ep_sums else 100.0
+                rew_diff = max(abs(rews_max - rews_min), 1e-6)
 
             flipped = 0
             for comp in feedback_data["corrections"]:
+                if not comp or len(comp) < 2 or not comp[0] or not comp[1]:
+                    continue
                 obs1 = torch.vstack([torch.as_tensor(p[0]).float() for p in comp[0]])
-                actions1 = torch.vstack([torch.as_tensor(p[1]).float() for p in comp[0]])
+                actions1 = _to_action_tensor(comp[0])
 
                 obs2 = torch.vstack([torch.as_tensor(p[0]).float() for p in comp[1]])
-                actions2 = torch.vstack([torch.as_tensor(p[1]).float() for p in comp[1]])
+                actions2 = _to_action_tensor(comp[1])
 
                 # Create masks for valid timesteps
                 original_len1 = obs1.size(0)

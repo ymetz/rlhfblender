@@ -57,72 +57,91 @@ def warmup() -> float:
 
 def run_projection_job(job: dict[str, Any]) -> dict[str, Any]:
     """
-    Compute the projection (+ inverse projection grid) and the reward/uncertainty predictions.
+    Compute the projection (+ inverse projection grid) and the reward/uncertainty predictions
+    across one or more starting positions (`start_ids` / `start_id`).
 
     Expected keys in ``job``:
         experiment_name, experiment_id, env_id, checkpoint_step, projection_method (default PCA),
         joint_projection_path (optional), reward_model_path, reward_model_type, policy_model_path,
-        policy_algorithm, state_file (optional), grid_resolution (default 20)
+        policy_algorithm, state_file (optional), grid_resolution (default 20),
+        start_ids (optional list[int], defaults to [start_id])
 
-    Returns a dict with ``projection_file``, ``prediction_file``, ``timings`` and ``error`` (if any).
+    Returns a dict with ``projection_file``, ``prediction_file``, ``projection_files``,
+    ``prediction_files``, ``timings`` and ``error`` (if any).
     """
     import numpy as np
 
     from rlhfblender.projections import generate_projections as gp
+    from rlhfblender.utils.benchmark_paths import build_projection_hash, get_benchmark_dir
 
     timings: dict[str, float] = {}
-    result: dict[str, Any] = {"projection_file": None, "prediction_file": None, "timings": timings, "error": None}
+    result: dict[str, Any] = {
+        "projection_file": None,
+        "prediction_file": None,
+        "projection_files": [],
+        "prediction_files": [],
+        "timings": timings,
+        "error": None,
+    }
 
     method = job.get("projection_method", "PCA")
     checkpoint_step = int(job["checkpoint_step"])
-    start_id = int(job.get("start_id", 0))
+    raw_start_ids = job.get("start_ids")
+    if isinstance(raw_start_ids, (list, tuple)) and len(raw_start_ids) > 0:
+        start_ids = [int(s) for s in raw_start_ids]
+    else:
+        start_ids = [int(job.get("start_id", 0))]
     env_name = _process_env_name(job["env_id"])
-    from rlhfblender.utils.benchmark_paths import build_projection_hash, get_benchmark_dir
 
-    projection_hash = build_projection_hash(env_name, job["experiment_id"], checkpoint_step, method, start_id)
-    projection_file = os.path.join("data", "saved_projections", f"{projection_hash}.json")
-    episode_path = str(
-        get_benchmark_dir(
-            category="episodes",
-            env_name=job["env_id"],
-            benchmark_id=job["experiment_id"],
-            checkpoint_step=checkpoint_step,
-            start_id=start_id,
-        )
-    )
+    # For spatial environments, precompute both EnvMap (default) and PCA so legend switching is instant.
+    methods_to_run: list[str] = [method]
+    if gp.has_spatial_env_map(job["env_id"]):
+        methods_to_run = []
+        for candidate_m in (gp.ENV_MAP_METHOD, method, "PCA"):
+            if candidate_m not in methods_to_run:
+                methods_to_run.append(candidate_m)
 
-    # ---- 1. Projection + inverse projection grid -------------------------------------------
+    # ---- 1. Projection + inverse projection grids across all start_ids & methods ------------
     t0 = time.time()
     inverse_options = gp.InverseProjectionOptions(
         grid_resolution=int(job.get("grid_resolution", 20)),
         auto_grid_range=True,
     )
     params = {
+        gp.ENV_MAP_METHOD: {},
         "UMAP": {"n_neighbors": 15, "min_dist": 0.1, "n_components": 2, "metric": "euclidean"},
         "PCA": {"n_components": 2},
         "t-SNE": {"perplexity": 30, "early_exaggeration": 12, "learning_rate": 200, "n_components": 2},
     }
 
-    async def _project():
+    per_start_meta: list[tuple[int, str, str, str]] = []
+
+    async def _project_all():
         await gp.database.connect()
         try:
-            return await gp.generate_projections(
-                experiment_id=job["experiment_name"],
-                checkpoint_step=checkpoint_step,
-                projection_method=method,
-                projection_props=params.get(method, {"n_components": 2}),
-                transition_embedding=False,
-                feature_embedding=False,
-                compute_inverse=True,
-                inverse_options=inverse_options,
-                joint_projection_path=job.get("joint_projection_path"),
-                start_id=start_id,
-            )
+            outputs: list[tuple[int, str, dict[str, Any]]] = []
+            for m_name in methods_to_run:
+                joint_path = None if gp.is_env_map_method(m_name) else job.get("joint_projection_path")
+                for sid in start_ids:
+                    res_s = await gp.generate_projections(
+                        experiment_id=job["experiment_name"],
+                        checkpoint_step=checkpoint_step,
+                        projection_method=m_name,
+                        projection_props=params.get(m_name, {"n_components": 2}),
+                        transition_embedding=False,
+                        feature_embedding=False,
+                        compute_inverse=True,
+                        inverse_options=inverse_options,
+                        joint_projection_path=joint_path,
+                        start_id=sid,
+                    )
+                    outputs.append((sid, m_name, res_s))
+            return outputs
         finally:
             await gp.database.disconnect()
 
     try:
-        projection_results = asyncio.run(_project())
+        projected_list = asyncio.run(_project_all())
     except Exception as exc:
         import traceback
 
@@ -130,25 +149,42 @@ def run_projection_job(job: dict[str, Any]) -> dict[str, Any]:
         result["error"] = f"projection failed: {exc}"
         return result
 
-    if not projection_results.get("projection"):
+    for sid, m_name, projection_results in projected_list:
+        if not projection_results.get("projection"):
+            continue
+        projection_hash = build_projection_hash(env_name, job["experiment_id"], checkpoint_step, m_name, sid)
+        projection_file = os.path.join("data", "saved_projections", f"{projection_hash}.json")
+        episode_path = str(
+            get_benchmark_dir(
+                category="episodes",
+                env_name=job["env_id"],
+                benchmark_id=job["experiment_id"],
+                checkpoint_step=checkpoint_step,
+                start_id=sid,
+            )
+        )
+        os.makedirs(os.path.dirname(projection_file), exist_ok=True)
+        json_results = {}
+        for key, value in projection_results.items():
+            if key == "inverse_results":
+                json_results[key] = value
+            elif isinstance(value, np.ndarray):
+                json_results[key] = value.tolist()
+            else:
+                json_results[key] = value
+        with open(projection_file, "w") as f:
+            json.dump(json_results, f)
+        result["projection_files"].append(projection_file)
+        per_start_meta.append((sid, m_name, projection_file, episode_path))
+
+    if not per_start_meta:
         result["error"] = "projection returned no points"
         return result
 
-    os.makedirs(os.path.dirname(projection_file), exist_ok=True)
-    json_results = {}
-    for key, value in projection_results.items():
-        if key == "inverse_results":
-            json_results[key] = value
-        elif isinstance(value, np.ndarray):
-            json_results[key] = value.tolist()
-        else:
-            json_results[key] = value
-    with open(projection_file, "w") as f:
-        json.dump(json_results, f)
-    result["projection_file"] = projection_file
+    result["projection_file"] = per_start_meta[0][2]
     timings["projection"] = time.time() - t0
 
-    # ---- 2. Reward / uncertainty predictions on the grid ----------------------------------
+    # ---- 2. Reward / uncertainty predictions on the grid (load predictor once) --------------
     reward_model_path = job.get("reward_model_path")
     policy_model_path = job.get("policy_model_path")
     if not reward_model_path or not os.path.exists(reward_model_path) or not policy_model_path or not os.path.exists(policy_model_path):
@@ -169,19 +205,84 @@ def run_projection_job(job: dict[str, Any]) -> dict[str, Any]:
             reward_model_type=job.get("reward_model_type", "unified"),
             state_file=job.get("state_file"),
         )
-        episode_data = load_episodes(episode_path)
-        grid_predictions = predictor.predict_for_inverse_projections(
-            inverse_projection_file=projection_file,
-            original_obs=episode_data["obs"],
-            original_actions=episode_data["actions"],
-            action_space_size=job.get("action_space_size"),
-        )
-        result["prediction_file"] = predictor.save_predictions(
-            predictions=grid_predictions,
-            output_dir=os.path.join("data", "saved_projections"),
-            filename_prefix="combined_predictions",
-            source_file=projection_file,
-        )
+        episode_cache: dict[str, dict[str, Any]] = {}
+        saved_by_method: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
+        for _sid, _m_name, projection_file, episode_path in per_start_meta:
+            if episode_path not in episode_cache:
+                episode_cache[episode_path] = load_episodes(episode_path)
+            episode_data = episode_cache[episode_path]
+            grid_predictions = predictor.predict_for_inverse_projections(
+                inverse_projection_file=projection_file,
+                original_obs=episode_data["obs"],
+                original_actions=episode_data["actions"],
+                action_space_size=job.get("action_space_size"),
+            )
+            pred_file = predictor.save_predictions(
+                predictions=grid_predictions,
+                output_dir=os.path.join("data", "saved_projections"),
+                filename_prefix="combined_predictions",
+                source_file=projection_file,
+            )
+            result["prediction_files"].append(pred_file)
+            saved_by_method.setdefault(_m_name, []).append((_sid, pred_file, grid_predictions))
+
+        # Pool start-state predictions per checkpoint for EnvMap so all start tabs share one unified background
+        env_spec = gp.get_spatial_env_spec(job["env_id"])
+        for _m_name, entries in saved_by_method.items():
+            if not gp.is_env_map_method(_m_name) or env_spec is None:
+                continue
+            if len(entries) <= 1:
+                for _sid, pfile, gdict in entries:
+                    gdict["projection_space"] = env_spec["space_tag"]
+                    with open(pfile, "w") as pf_out:
+                        json.dump(gdict, pf_out)
+                continue
+            from scipy import spatial as sp_spatial
+
+            pooled_c = np.vstack([np.asarray(e[2]["original_coordinates"], dtype=np.float32) for e in entries if len(e[2].get("original_coordinates", [])) > 0])
+            pooled_p = np.concatenate([np.asarray(e[2]["original_predictions"], dtype=np.float32) for e in entries if len(e[2].get("original_predictions", [])) > 0])
+            pooled_u = np.concatenate([np.asarray(e[2]["original_uncertainties"], dtype=np.float32) for e in entries if len(e[2].get("original_uncertainties", [])) > 0])
+            if pooled_c.shape[0] == 0:
+                continue
+            bx = tuple(float(v) for v in env_spec["x_range"])
+            by = tuple(float(v) for v in env_spec["y_range"])
+            xr = (min(bx[0], float(np.min(pooled_c[:, 0]))), max(bx[1], float(np.max(pooled_c[:, 0]))))
+            yr = (min(by[0], float(np.min(pooled_c[:, 1]))), max(by[1], float(np.max(pooled_c[:, 1]))))
+            res_n = 28
+            xs = np.linspace(xr[0], xr[1], res_n, dtype=np.float32)
+            ys = np.linspace(yr[0], yr[1], res_n, dtype=np.float32)
+            gx, gy = np.meshgrid(xs, ys)
+            gcoords = np.stack([gx.flatten(), gy.flatten()], axis=1).astype(np.float32)
+            svec = np.array([[1.0 / max(xr[1] - xr[0], 1e-3), 1.0 / max(yr[1] - yr[0], 1e-3)]], dtype=np.float32)
+            tree = sp_spatial.KDTree(pooled_c * svec)
+            k_nn = min(12, int(pooled_c.shape[0]))
+            dists, idxs = tree.query(gcoords * svec, k=k_nn)
+            if k_nn == 1:
+                dists, idxs = dists[:, None], idxs[:, None]
+            dists_f = np.asarray(dists, dtype=np.float32)
+            w = 1.0 / (dists_f**2 + 2.5e-3)
+            w /= np.sum(w, axis=1, keepdims=True)
+            gpreds = np.sum(pooled_p[idxs] * w, axis=1).astype(np.float32)
+            lunc = np.sum(pooled_u[idxs] * w, axis=1).astype(np.float32)
+            u_low = float(np.percentile(pooled_u, 10))
+            u_high = max(float(np.percentile(pooled_u, 95)), u_low + 0.12)
+            fblend = np.clip((dists_f[:, 0] - 0.04) / 0.22, 0.0, 1.0)
+            guncs = (1.0 - fblend) * lunc + fblend * np.maximum(lunc, u_high)
+            for _sid, pfile, gdict in entries:
+                gdict["grid_coordinates"] = gcoords.tolist()
+                gdict["grid_x"] = gx.tolist()
+                gdict["grid_y"] = gy.tolist()
+                gdict["grid_predictions"] = gpreds.tolist()
+                gdict["grid_uncertainties"] = guncs.tolist()
+                gdict["pooled_coordinates"] = pooled_c.tolist()
+                gdict["pooled_predictions"] = pooled_p.tolist()
+                gdict["pooled_uncertainties"] = pooled_u.tolist()
+                gdict["pooled_start_count"] = len(entries)
+                gdict["projection_space"] = env_spec["space_tag"]
+                with open(pfile, "w") as pf_out:
+                    json.dump(gdict, pf_out)
+        if result["prediction_files"]:
+            result["prediction_file"] = result["prediction_files"][0]
     except Exception as exc:
         import traceback
 

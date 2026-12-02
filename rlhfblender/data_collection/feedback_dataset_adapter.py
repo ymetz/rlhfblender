@@ -325,6 +325,19 @@ class FeedbackDatasetAdapter:
         if hasattr(target, "data") and target.data is not None:
             return target.data
 
+        # If target references a saved generated/painted trajectory NPZ, load it directly
+        target_path = getattr(target, "path", None)
+        if target_path:
+            loaded = FeedbackDatasetAdapter._load_npz_trajectory(target_path)
+            if loaded:
+                if isinstance(target, State):
+                    return [loaded[target.step]] if 0 <= target.step < len(loaded) else []
+                if isinstance(target, Segment):
+                    start = max(0, target.start)
+                    end = min(len(loaded), target.end + 1) if target.end >= 0 else len(loaded)
+                    return loaded[start:end]
+                return loaded
+
         # Load episode data from files using reference information
         if target.env_name and target.benchmark_id >= 0 and target.checkpoint_step >= 0 and target.episode_num >= 0:
             episode_path = str(

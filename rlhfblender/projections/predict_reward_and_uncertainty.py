@@ -661,6 +661,13 @@ class RewardUncertaintyPredictor:
         # Include file info for reference
         results["source_file"] = os.path.basename(inverse_projection_file)
         results["prediction_timestamp"] = import_time.strftime("%Y-%m-%d %H:%M:%S")
+        proj_space = (
+            (projection_data.get("inverse_results") or {})
+            .get("inverse_model_info", {})
+            .get("projection_space")
+        )
+        if proj_space:
+            results["projection_space"] = proj_space
 
         return results
 
@@ -775,7 +782,9 @@ def load_episodes(episode_path: str) -> dict[str, np.ndarray]:
         episode_data_list = [np.load(file, allow_pickle=True) for file in episode_files]
         concatenated_data = {}
         for key in episode_data_list[0].files:
-            concatenated_data[key] = np.concatenate([data[key] for data in episode_data_list], axis=0)
+            arrs = [data[key] for data in episode_data_list if key in data.files and np.asarray(data[key]).ndim >= 1]
+            if arrs:
+                concatenated_data[key] = np.concatenate(arrs, axis=0)
         for data in episode_data_list:
             data.close()
         episode_data = concatenated_data
